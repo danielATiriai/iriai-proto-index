@@ -51,7 +51,7 @@ export class ScaleCheck {
         await this.issues.open(
           'scale',
           'Search: the scale trigger for Elasticsearch is met',
-          `${why}. Search runs on Postgres; switching Elasticsearch on is the follow-up PR described in docs/search-without-elasticsearch/spec.md (6.4).`,
+          `${why}. Search runs on Postgres; switching Elasticsearch on is the follow-up PR described in https://github.com/danielATiriai/iriai-spec/blob/main/iriai-proto-index/legacy-specs/references/iriai-proto-index/docs/search-without-elasticsearch/spec.md (6.4).`,
         )
       }
     } catch (err) {
