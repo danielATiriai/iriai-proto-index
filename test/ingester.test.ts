@@ -14,6 +14,8 @@ const AUTHOR = 'did:plc:ingesterauthor0000000000'
 class FakeSocket implements Socket {
   private listeners = new Map<string, ((msg: { data: unknown }) => void)[]>()
   closed = false
+  /** A dead connection: closing it never reports back. */
+  dead = false
   constructor(readonly url: URL) {}
   addEventListener(type: string, listener: (msg: { data: unknown }) => void): void {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
@@ -30,6 +32,7 @@ class FakeSocket implements Socket {
   close(): void {
     if (this.closed) return
     this.closed = true
+    if (this.dead) return
     setImmediate(() => this.fire('close'))
   }
 }
@@ -58,6 +61,7 @@ describe('ingester', { skip: !databaseUrl && 'TEST_DATABASE_URL not set' }, () =
     kind: 'commit',
     commit: { rev: `3m${String(++rev).padStart(11, '2')}`, operation: 'create', collection, rkey, record, cid: 'bafyreibjytuinufvu3gimfxyqjbptuws7g3sdekx2igq5dts4ar7jgxjbq' },
   })
+  const identity = () => ({ did: AUTHOR, time_us: t++, kind: 'identity', identity: { did: AUTHOR } })
   const latest = () => sockets[sockets.length - 1]
   async function next(count: number): Promise<FakeSocket> {
     await until(() => sockets.length >= count, `connection ${count}`)
@@ -103,6 +107,43 @@ describe('ingester', { skip: !databaseUrl && 'TEST_DATABASE_URL not set' }, () =
     const second = await next(2)
     assert.equal(second.url.searchParams.get('cursor'), String(t - 5_000_000))
     assert.equal(ingester.status.connected, true)
+  })
+
+  it('replaces a connection that never opens, and one that goes silent after opening', async () => {
+    await writeCheckpoint(base, CHECKPOINT, t)
+    ingester = new Ingester(settings, db, new Projector({ db, plcUrl: net.url, log: () => {} }), () => {}, {
+      openSocket: (url) => (sockets.push(new FakeSocket(new URL(url))), latest()),
+      backoffMs: 5,
+      silentMs: 100,
+    })
+    await ingester.start()
+    // The first connection neither opens nor closes.
+    sockets[0].dead = true
+    const second = await next(2)
+    second.dead = true
+    assert.equal(sockets[0].closed, true)
+    assert.equal(ingester.status.connected, true)
+
+    // Messages keep a connection alive for longer than the silence limit.
+    for (let n = 0; n < 8; n++) {
+      second.send(identity())
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.equal(sockets.length, 2)
+    const handled = t - 1
+    await until(() => ingester.status.lastEventUs === handled, 'the last message')
+
+    // Then it goes silent: the next one resumes from the last handled event.
+    await until(() => sockets.length === 3, 'connection 3')
+    assert.equal(ingester.status.connected, false)
+    assert.equal(sockets[2].url.searchParams.get('cursor'), String(handled - 5_000_000))
+
+    // Whatever the abandoned connection still sends or reports is ignored.
+    second.send(identity())
+    second.open()
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(ingester.status.connected, false)
+    assert.equal(ingester.status.lastEventUs, handled)
   })
 
   it('skips and records an event that fails the same way every time, then carries on', async () => {
