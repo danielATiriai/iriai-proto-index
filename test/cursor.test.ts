@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { ABSOLUTE_MS, IDLE_MS, CursorError, decodeCursor, encodeCursor } from '../src/query/cursor.js'
+import { ABSOLUTE_MS, IDLE_MS, CursorError, bindingHash, decodeCursor, encodeCursor } from '../src/query/cursor.js'
+import { bindingOf, parseEventQuery } from '../src/query/params.js'
+import { queryEvents } from '../src/query/service.js'
+import { loadSettings } from '../src/settings.js'
 
 const key = randomBytes(32)
 const expect = { svc: 'query.iriai.app', bind: 'b1' }
@@ -33,6 +36,25 @@ describe('cursors', () => {
     assert.equal(code(() => decodeCursor(token, randomBytes(32), expect, t0)), 'InvalidCursor')
     assert.equal(code(() => decodeCursor(token, key, { ...expect, bind: 'b2' }, t0)), 'InvalidCursor')
     assert.equal(code(() => decodeCursor(token, key, { ...expect, svc: 'other' }, t0)), 'InvalidCursor')
+  })
+
+  it('from another SERVICE_ID or key are InvalidCursor in queryEvents', async () => {
+    const env = { DATABASE_URL: 'postgres://db', ROLE: 'query', CURSOR_KEY: key.toString('base64') }
+    const production = loadSettings(env)
+    const params = { sort: 'startsAt' }
+    const bind = bindingHash(bindingOf(parseEventQuery(new URLSearchParams(params))))
+    const now = Date.now()
+    const cursor = encodeCursor({ svc: production.serviceId, bind, be: 'postgres', pit: '1', after: [], created: now, issued: now }, production.cursorKey)
+    const q = parseEventQuery(new URLSearchParams({ ...params, cursor }))
+    // The page after an accepted cursor is empty, and nothing is stored.
+    const search = { postgres: { page: async () => ({ hits: [], snapshot: '1' }), closeSnapshot: async () => {} } } as never
+    const ask = (s: { serviceId: string; cursorKey: Buffer }) =>
+      queryEvents({ db: undefined as never, search, serviceId: s.serviceId, cursorKey: s.cursorKey }, q, now)
+    const invalid = (err: unknown) => err instanceof CursorError && err.error === 'InvalidCursor'
+
+    assert.deepEqual(await ask(production), { events: [] })
+    await assert.rejects(ask(loadSettings({ ...env, SERVICE_ID: 'query.staging.iriai.app' })), invalid)
+    await assert.rejects(ask(loadSettings({ ...env, CURSOR_KEY: randomBytes(32).toString('base64') })), invalid)
   })
 
   it('expire after 15 idle minutes or one hour, whichever is first', () => {

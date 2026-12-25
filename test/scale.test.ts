@@ -99,9 +99,10 @@ describe('GitHub issues', { skip: !databaseUrl && 'TEST_DATABASE_URL not set' },
 
   it('without a token only logs, and opens the issue once a token is set', async () => {
     const logs: string[] = []
-    await new GitHubIssues(db, undefined, 'o/r', (m) => logs.push(m)).open('k', 'title', 'body')
-    assert.match(logs[0], /GITHUB_ALERT_TOKEN not set/)
     const sent: string[] = []
+    await new GitHubIssues(db, undefined, 'o/r', (m) => logs.push(m), fake(sent)).open('k', 'title', 'body')
+    assert.match(logs[0], /GITHUB_ALERT_TOKEN not set/)
+    assert.deepEqual(sent, [], 'nothing was sent to GitHub')
     await new GitHubIssues(db, 'token', 'o/r', () => {}, fake(sent)).open('k', 'title', 'body')
     assert.deepEqual(sent, ['title'], 'the cause was not held for a day by the undelivered one')
   })

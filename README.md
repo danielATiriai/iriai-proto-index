@@ -12,6 +12,8 @@ Access is **interim** (D-14): open, with no key, and per-caller rate limits.
 
 Base URL: `https://query.iriai.app` (Railway service `query` in the `placeproto` project).
 
+**Staging copy:** `https://query.staging.iriai.app` runs the `staging` branch, to try a change before its release. It has its own ingester, database and cursor key, and no copy of production's data: it reads the steward's events in full at its first start and then follows the public stream, so events other accounts published before that are missing. It has no `GITHUB_ALERT_TOKEN`, so its alerts are only logged, and no Elasticsearch.
+
 ```
 GET /xrpc/app.iriai.proto.queryEvents?latitude=37.785054&longitude=-122.429827
 GET /xrpc/app.iriai.proto.queryEvents?sort=startsAt&windowStart=2026-10-15T00:00:00-07:00
@@ -46,7 +48,7 @@ Iriai runs no stream of its own in YC (D-13). To follow PlaceProto events as the
   - **Writing ingestion tables by hand takes search down.** Any change to `records`, `accounts` or `index_state` from a connection without `iriai.search_writer=1` (psql, say) clears verification, and search answers 503 until the next upkeep fills and compares again, about 10 minutes. `checkpoints` and `skipped_events` can be changed safely.
   - **Scale check.** The query service records each day's calls and Postgres search timings, and every 10 minutes the ingester records the event count (`search_stats`, kept 90 days). It opens a GitHub issue, at most one per cause in 23 hours, when the scale trigger is met: `SEARCH_ON_EVENTS` events, or 3 days that each have at least `SEARCH_ON_MIN_CALLS` calls and a p95 of at least `SEARCH_ON_P95_MS` or a timeout rate over `SEARCH_ON_TIMEOUT_RATE`. It also opens one after a failed comparison and after 3 checks in a row find Postgres unverified. Switching a search engine back on is a later, separate change; this check only says when it is due. Query health shows the last check (`search.scale`). `SEARCH_ON_P95_MS` must be a histogram bucket edge (a multiple of 10 up to 500, or of 50 up to 2,000).
 - **Query** (`ROLE=query`) serves the API from Postgres once it is verified; otherwise the answer is `ServiceUnavailable`. Every cursor Elasticsearch issued answers `CursorExpired`. It checks PostgreSQL to suppress results that stopped being complete. Rate limits are per caller, by the `X-Real-IP` address Railway's edge sets. `query.iriai.app` stays DNS-only on Cloudflare, since proxying it would make every caller a Cloudflare address. A paging session counts against the hourly limit only when an answer returns a cursor.
-- **Health** (`/xrpc/_health`) reports ingestion lag, sidecar counts by state, inactive accounts and accounts awaiting a rebuild, skipped events, the backend serving new sessions with its size (`index`), and the search state behind that choice (`search`).
+- **Health** (`/xrpc/_health`) reports the query service's deployed commit (`revision`, from Railway's `RAILWAY_GIT_COMMIT_SHA`; null without it), ingestion lag, sidecar counts by state, inactive accounts and accounts awaiting a rebuild, skipped events, the backend serving new sessions with its size (`index`), and the search state behind that choice (`search`).
 
 ## Configuration
 
@@ -73,10 +75,10 @@ npm ci
 npm test                                   # unit tests
 TEST_DATABASE_URL=postgres://… npm test   # everything, as CI runs it
 npm run check-contracts                    # vendored contracts match the v0.1.0 release
-node scripts/acceptance.mjs [base URL]     # live check of a deployed query service
+node scripts/acceptance.mjs [base URL] [--commit <full hash>]   # live check of a deployed query service
 node scripts/stream-check.mjs [host]       # spike 3: stop, restart and replay on public Jetstream
 ```
 
-The **Acceptance** workflow runs the live check from GitHub against `https://query.iriai.app` (or another URL): it lists every sidecar the steward has published from its PDS, then checks that queryEvents near Peace Plaza returns exactly those events, nearest first and earliest first, a few per page, and that getEvent and the health report answer.
+The **Acceptance** workflow runs the live check from GitHub against `https://query.iriai.app` (or another URL): it lists every sidecar the steward has published from its PDS, then checks that queryEvents near Peace Plaza returns exactly those events, nearest first and earliest first, a few per page, and that getEvent and the health report answer. The check fails when `ingestion.lagSeconds` is over 300, null or missing. Run by hand with `--commit`, it also fails unless `revision` is that commit.
 
 `contracts/` is vendored from the v0.1.0 release bundle (SHA-256 in `contracts/SOURCE.json`). `src/contracts/location.ts` and `sidecar.ts` are copies of the release's source files. CI checks both against the release. To move to a new contracts release, replace them and update `SOURCE.json`.

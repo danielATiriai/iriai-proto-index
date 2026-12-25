@@ -22,6 +22,8 @@ export interface ServerDeps {
   cursorKey: Buffer
   rateLimitPerMinute: number
   pagingSessionsPerHour: number
+  /** The deployed commit, which health reports; null when it is not known. */
+  revision?: string | null
   /** Extra health fields, such as the ingester's live status when it runs in this process. */
   health?: () => Record<string, unknown>
 }
@@ -81,6 +83,7 @@ export function createQueryServer(deps: ServerDeps) {
 /** Service health with ingestion freshness (PlaceProto §4); never fails, reports what it can reach. */
 async function health(deps: ServerDeps): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {
+    revision: deps.revision ?? null,
     contracts: contracts.tag,
     namespace: config.namespace,
     collections: [config.communityEventCollection, `${config.namespace}.event`],

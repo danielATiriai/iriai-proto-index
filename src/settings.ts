@@ -20,6 +20,8 @@ export interface Settings {
   cursorKey: Buffer
   rateLimitPerMinute: number
   pagingSessionsPerHour: number
+  /** The commit Railway deployed (RAILWAY_GIT_COMMIT_SHA), for health; null elsewhere, as on a laptop. */
+  revision: string | null
   /** GITHUB_ALERT_TOKEN (ingester): opens search issues (spec 6.4); without it they are only logged. */
   githubAlertToken?: string
   githubAlertRepo: string
@@ -58,6 +60,7 @@ export function loadSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     cursorKey,
     rateLimitPerMinute: Number(env.RATE_LIMIT_PER_MINUTE ?? 120),
     pagingSessionsPerHour: Number(env.PAGING_SESSIONS_PER_HOUR ?? 60),
+    revision: env.RAILWAY_GIT_COMMIT_SHA || null,
     githubAlertToken: env.GITHUB_ALERT_TOKEN || undefined,
     githubAlertRepo: env.GITHUB_ALERT_REPO ?? 'danielATiriai/iriai-proto-index',
     thresholds: {
