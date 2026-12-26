@@ -4,14 +4,38 @@
 // PDS, then asks the query service for the steward's events near Peace Plaza,
 // by distance and by start time, a few per page so the cursor is exercised,
 // and checks that each listing returns exactly those events in order. Ends
-// with one getEvent and the health report.
+// with one getEvent and the health report, which must show that the ingester
+// handled a message from the public stream in the last 5 minutes and, with
+// --commit, that the service runs that commit (the full hash).
 //
-//   node scripts/acceptance.mjs [https://query.iriai.app]
-const BASE = (process.argv[2] ?? process.env.QUERY_URL ?? 'https://query.iriai.app').replace(/\/$/, '')
+//   node scripts/acceptance.mjs [https://query.iriai.app] [--commit <hash>]
+import { parseArgs } from 'node:util'
+
+const { url, commit: expectedCommit } = options()
+const BASE = (url ?? process.env.QUERY_URL ?? 'https://query.iriai.app').replace(/\/$/, '')
+const MAX_LAG_SECONDS = 300
 const STEWARD = process.env.STEWARD_DID ?? 'did:plc:kd5s7zyp7nje43ievnqhgzrr'
 const NS = 'app.iriai.proto'
 const PEACE_PLAZA = { latitude: '37.785054', longitude: '-122.429827' }
 const PAGE = 4
+
+/** The command line. An empty --commit (an unset shell variable, say) or a stray argument is refused, so no check is skipped silently. */
+function options() {
+  try {
+    const { values, positionals } = parseArgs({ allowPositionals: true, options: { commit: { type: 'string' } } })
+    if (values.commit === '') throw new Error('--commit needs a commit hash')
+    if (positionals.length > 1) throw new Error(`unexpected argument: ${positionals[1]}`)
+    return { url: positionals[0], commit: values.commit }
+  } catch (err) {
+    console.error(`${err.message}\nusage: node scripts/acceptance.mjs [base URL] [--commit <hash>]`)
+    process.exit(2)
+  }
+}
+
+/** A health field as text; one that is not in the report is "missing". */
+function shown(value) {
+  return value === undefined ? 'missing' : typeof value === 'string' ? value : JSON.stringify(value)
+}
 
 let failures = 0
 function check(ok, message) {
@@ -95,6 +119,10 @@ if (first) {
 const health = await json(`${BASE}/xrpc/_health`)
 console.log(`\nHealth: ${JSON.stringify(health)}`)
 check(health.index?.ok === true, `index reachable (backend: ${health.index?.backend ?? 'not reported'})`)
+if (expectedCommit === undefined) console.log(`  revision: ${shown(health.revision)}`)
+else check(health.revision === expectedCommit, `revision is ${shown(health.revision)} (expected ${expectedCommit})`)
+const lag = health.ingestion?.lagSeconds
+check(typeof lag === 'number' && lag <= MAX_LAG_SECONDS, `ingestion.lagSeconds is ${shown(lag)} (at most ${MAX_LAG_SECONDS})`)
 
 console.log(failures ? `\n${failures} check(s) failed` : '\nAll checks passed')
 process.exit(failures ? 1 : 0)

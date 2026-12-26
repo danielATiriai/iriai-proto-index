@@ -26,6 +26,13 @@ describe('settings', () => {
     assert.throws(() => loadSettings({ ROLE: 'ingester' }), /DATABASE_URL/)
   })
 
+  it('takes the deployed commit from Railway, and null without it', () => {
+    const query = { ...base, ROLE: 'query', CURSOR_KEY: key }
+    assert.equal(loadSettings({ ...query, RAILWAY_GIT_COMMIT_SHA: 'a'.repeat(40) }).revision, 'a'.repeat(40))
+    assert.equal(loadSettings(query).revision, null)
+    assert.equal(loadSettings({ ...query, RAILWAY_GIT_COMMIT_SHA: '' }).revision, null)
+  })
+
   it('takes a p95 threshold only on a histogram bucket edge', () => {
     assert.equal(loadSettings({ ...base, ROLE: 'ingester', SEARCH_ON_P95_MS: '300' }).thresholds.onP95Ms, 300)
     assert.throws(() => loadSettings({ ...base, ROLE: 'ingester', SEARCH_ON_P95_MS: '255' }), /bucket edge/)
