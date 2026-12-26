@@ -29,6 +29,12 @@ const MAX_BACKOFF_MS = 30_000
 const STABLE_MS = 60_000
 /** Health reports the ingester as down once it has been disconnected this long. */
 const STALE_MS = 60_000
+/**
+ * Account events arrive many times a second whatever the filter, so a
+ * connection with no message for this long is dead, even if neither side
+ * closed it. It is dropped and opened again.
+ */
+const SILENT_MS = 60_000
 
 /** The part of the WebSocket API the ingester uses, so tests can stand in for Jetstream. */
 export interface Socket {
@@ -41,6 +47,8 @@ export interface IngesterOptions {
   openSocket?: (url: string) => Socket
   /** First reconnect delay; doubles per failed attempt up to 30 s. */
   backoffMs?: number
+  /** How long a connection may stay silent, opening included, before it is replaced. */
+  silentMs?: number
 }
 
 export interface IngesterStatus {
@@ -82,6 +90,8 @@ export class Ingester {
   private failures = new Map<number, { tries: number; error: string }>()
   private openSocket: (url: string) => Socket
   private backoffMs: number
+  private silentMs: number
+  private silenceTimer?: NodeJS.Timeout
 
   constructor(
     private settings: Settings,
@@ -96,6 +106,7 @@ export class Ingester {
     this.scale = new ScaleCheck(db, settings.thresholds, issues, log)
     this.openSocket = options.openSocket ?? ((url) => new WebSocket(url))
     this.backoffMs = options.backoffMs ?? 1_000
+    this.silentMs = options.silentMs ?? SILENT_MS
   }
 
   /** False once the stream has been disconnected for more than a minute. */
@@ -129,6 +140,7 @@ export class Ingester {
     this.stopped = true
     for (const t of this.timers) clearInterval(t)
     clearTimeout(this.reconnectTimer)
+    clearTimeout(this.silenceTimer)
     this.ws?.close()
     await this.queue
     await this.scaling
@@ -188,12 +200,35 @@ export class Ingester {
     // the reconnect starts from the last event that was.
     let broken = false
     let openedAt: number | undefined
+    const heard = () => {
+      if (this.ws !== ws || this.stopped) return
+      clearTimeout(this.silenceTimer)
+      this.silenceTimer = setTimeout(() => {
+        // The close event may never come for a dead connection, so this does not wait for it.
+        broken = true
+        this.ws = undefined
+        this.status.errors++
+        this.log(`no message from Jetstream for ${this.silentMs / 1000} s; reconnecting`)
+        ws.close()
+        lost()
+      }, this.silentMs)
+    }
+    const lost = () => {
+      clearTimeout(this.silenceTimer)
+      this.status.connected = false
+      this.status.disconnectedSince ??= Date.now()
+      this.reconnect()
+    }
+    heard()
     ws.addEventListener('open', () => {
+      if (this.ws !== ws) return
+      heard()
       openedAt = Date.now()
       this.status.connected = true
       this.status.disconnectedSince = undefined
     })
     ws.addEventListener('message', (msg) => {
+      heard()
       let evt: JetstreamEvent
       try {
         evt = JSON.parse(String(msg.data))
@@ -219,10 +254,8 @@ export class Ingester {
     })
     ws.addEventListener('close', () => {
       if (this.ws !== ws) return
-      this.status.connected = false
-      this.status.disconnectedSince ??= Date.now()
       if (!broken && openedAt !== undefined && Date.now() - openedAt >= STABLE_MS) this.attempt = 0
-      this.reconnect()
+      lost()
     })
     ws.addEventListener('error', () => {})
   }
