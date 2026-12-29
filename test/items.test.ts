@@ -64,16 +64,12 @@ function fixture(rows: Row[] = []) {
   return { state, reader, logs, space, open }
 }
 
-test('signed stand-in paginates writers and rows and ignores the space in getRecord URIs', async () => {
+async function signedStandIn(rows: Row[], pageSize: number) {
   const kem = (await P256Keypair.create()).did().slice('did:key:'.length)
-  const rows = [
-    row(post, 'a', { createdAt }), pin(post, 'a', '1'),
-    row(post, 'b', { createdAt }), row(location, 'b', { subject: 'at://' + owner + '/fixture/' + post + '/b' }),
-  ]
+  const byKey = new Map(rows.map(r => [r.collection + '/' + r.rkey, r]))
+  const state = { denied: false, brokenPage: false }
   const calls: string[] = []
   const keys = new Set<string>()
-  let denied = false
-  let brokenPage = false
   const open = accountServer('https://pds.example', 'https://plc.example', 'reader', 'test-password', async (input, init) => {
     const url = new URL(String(input))
     const method = url.pathname.split('.').pop()!
@@ -93,7 +89,7 @@ test('signed stand-in paginates writers and rows and ignores the space in getRec
       const body = JSON.parse(String(init?.body))
       assert.equal(body.delegationToken, 'token')
       keys.add(body.credentialKey)
-      return denied ? Response.json({ error: 'SpaceNotFound' }, { status: 400 }) : Response.json({ credential: 'credential' })
+      return state.denied ? Response.json({ error: 'SpaceNotFound' }, { status: 400 }) : Response.json({ credential: 'credential' })
     }
     assert.equal(headers.get('authorization'), 'Atproto-Space-Credential credential')
     assert.equal(headers.get('atproto-space-audience'), owner)
@@ -107,16 +103,26 @@ test('signed stand-in paginates writers and rows and ignores the space in getRec
     assert.ok(headers.has('accept-signature'))
     if (method === 'listRecords') {
       const offset = Number(q.get('cursor'))
-      if (brokenPage && offset) return Response.json({ records: null })
-      const records = rows.slice(offset, offset + 2).map(({ collection, rkey, cid }) => ({ collection, rkey, cid }))
-      return Response.json({ records, ...(offset === 0 && { cursor: '2' }) })
+      assert.equal(q.get('limit'), '100')
+      if (state.brokenPage && offset) return Response.json({ records: null })
+      const records = rows.slice(offset, offset + pageSize).map(({ collection, rkey, cid }) => ({ collection, rkey, cid }))
+      return Response.json({ records, ...(offset + pageSize < rows.length && { cursor: String(offset + pageSize) }) })
     }
     assert.equal(method, 'getRecord')
-    const r = rows.find(r => r.collection === q.get('collection') && r.rkey === q.get('rkey'))!
+    const r = byKey.get(q.get('collection') + '/' + q.get('rkey'))!
     return Response.json({ ...r, uri: 'at://' + owner + '/fixture/' + r.collection + '/' + r.rkey })
   })
   const logs: string[] = []
   const space = new Space(config, open, s => logs.push(s))
+  return { space, open, calls, keys, logs, state }
+}
+
+test('signed stand-in paginates writers and rows and ignores the space in getRecord URIs', async () => {
+  const rows = [
+    row(post, 'a', { createdAt }), pin(post, 'a', '1'),
+    row(post, 'b', { createdAt }), row(location, 'b', { subject: 'at://' + owner + '/fixture/' + post + '/b' }),
+  ]
+  const { space, open, calls, keys, logs, state } = await signedStandIn(rows, 2)
   await space.refresh()
   assert.equal(calls.filter(c => c === 'getRecord').length, 4)
   assert.equal(one(space, uri(post, 'a')).location?.uri, uri(location, 'a'))
@@ -125,11 +131,11 @@ test('signed stand-in paginates writers and rows and ignores the space in getRec
   assert.match(logs.join(), /Location/)
   assert.doesNotMatch(logs.join(), /fixture|password|at:\/\//)
   assert.equal(await (await (await open(config)).blob(owner, cid)).text(), bytes.toString())
-  brokenPage = true
-  rows[0] = row(post, 'a', { createdAt, text: 'incomplete refresh' })
+  state.brokenPage = true
+  rows[0].value.text = 'incomplete refresh'
   await space.refresh()
   assert.equal(one(space, uri(post, 'a')).value.text, undefined)
-  denied = true
+  state.denied = true
   await space.refresh()
   assert.equal(keys.size, 4)
   assert.throws(() => list(space, area), { error: 'AccountNotServed' })
@@ -375,15 +381,27 @@ test('withdrawal during a file fetch prevents serving or caching the bytes', asy
   await assert.rejects(read, { status: 404 })
 })
 
-test('measure a full in-memory refresh of 1,000 publications', async t => {
-  const { space, reader } = fixture()
-  reader.records = async () => Array.from({ length: 1000 }, (_, i) =>
-    row(post, String(i), { createdAt, text: 'Test publication ' + i, media: [image] }))
+test('measure a signed read of 1,000 publications with Locations', async t => {
+  const rows: Row[] = []
+  for (let i = 0; i < 1000; i++) {
+    rows.push(row(post, String(i), { createdAt, text: 'Test publication ' + i, media: [image] }),
+      pin(post, String(i), '1'))
+  }
+  const { space, calls } = await signedStandIn(rows, 100)
   const memory = process.memoryUsage().rss
   const start = performance.now()
   await space.refresh()
+  const elapsed = performance.now() - start
+  const rssChange = process.memoryUsage().rss - memory
+
+  assert.equal(calls.filter(c => c === 'listRecords').length, 20)
+  assert.equal(calls.filter(c => c === 'getRecord').length, 2000)
   assert.equal(space.items.size, 1000)
-  t.diagnostic(`1000 items in ${performance.now() - start} ms, RSS change ${process.memoryUsage().rss - memory} bytes`)
+  for (let i = 0; i < 1000; i++) {
+    assert.equal(space.items.get(uri(post, String(i)))?.location?.uri, uri(location, String(i)))
+  }
+  t.diagnostic(`1000 items with Locations in ${elapsed.toFixed(1)} ms, ${calls.length} requests, ` +
+    `RSS change ${rssChange} bytes. Real network latency is not included.`)
 })
 
 test('a small disk budget evicts the older file and downloads it again', async t => {
