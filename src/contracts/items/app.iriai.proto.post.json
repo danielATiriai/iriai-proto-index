@@ -1,0 +1,84 @@
+{
+  "lexicon": 1,
+  "id": "app.iriai.proto.post",
+  "description": "A publication with optional text and ordered media.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "A post. Only createdAt is required, so a post can be pictures alone.",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": [
+          "createdAt"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "maxLength": 30000,
+            "maxGraphemes": 3000,
+            "description": "The words of the post."
+          },
+          "langs": {
+            "type": "array",
+            "maxLength": 3,
+            "items": {
+              "type": "string",
+              "format": "language"
+            },
+            "description": "The languages of the text."
+          },
+          "about": {
+            "type": "array",
+            "items": {
+              "type": "ref",
+              "ref": "#subject"
+            },
+            "description": "Records this post is about, such as a place or an event."
+          },
+          "uris": {
+            "type": "array",
+            "items": {
+              "type": "ref",
+              "ref": "app.iriai.proto.defs#link"
+            },
+            "description": "Links for the post, such as where it was first published."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "Client-declared timestamp when the post was first published."
+          },
+          "media": {
+            "type": "array",
+            "description": "Images and videos in display order.",
+            "items": {
+              "type": "union",
+              "closed": false,
+              "refs": [
+                "app.iriai.proto.defs#image",
+                "app.iriai.proto.defs#video",
+                "app.iriai.proto.defs#externalImage",
+                "app.iriai.proto.defs#externalVideo"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "subject": {
+      "type": "object",
+      "required": [
+        "uri"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string",
+          "format": "at-uri",
+          "description": "Full AT URI of the record."
+        }
+      },
+      "description": "One record discussed in the post."
+    }
+  }
+}

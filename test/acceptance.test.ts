@@ -102,6 +102,13 @@ describe('the live check (scripts/acceptance.mjs)', () => {
     })
   }
 
+  it('requires a fresh read for each enabled space', async () => {
+    health.spaces = [{ checkedAt: new Date().toISOString() }]
+    assert.equal((await run(base)).code, 0)
+    health.spaces = [{ checkedAt: new Date().toISOString() }, { checkedAt: new Date(Date.now() - 120000).toISOString() }]
+    assert.equal((await run(base)).code, 1)
+  })
+
   it('passes at a lag of 300 seconds and fails at 301', async () => {
     health.ingestion = { lagSeconds: 300 }
     const at = await run(base)

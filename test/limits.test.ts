@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { Limits } from '../src/query/limits.js'
+import { Limits, ItemLimits } from '../src/query/limits.js'
 
 describe('per-caller limits', () => {
   it('allow N requests a minute, then say how long to wait', () => {
@@ -24,4 +24,14 @@ describe('per-caller limits', () => {
     assert.equal(l.sessionWait('b', t + 2000), 0)
     assert.equal(l.sessionWait('a', t + 3_600_001), 0)
   })
+})
+
+it('lets ten phones share Wi-Fi with independent per-minute query and file allowances', () => {
+  const limits = new ItemLimits()
+  for (let phone = 0; phone < 10; phone++) {
+    for (let i = 0; i < 60; i++) assert.equal(limits.queries.request('wifi', 0), 0)
+    for (let i = 0; i < 300; i++) assert.equal(limits.files.request('wifi', 0), 0)
+  }
+  assert.equal(limits.queries.request('wifi', 1), 60)
+  assert.equal(limits.files.request('wifi', 1), 60)
 })

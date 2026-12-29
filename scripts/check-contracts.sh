@@ -19,3 +19,14 @@ for f in $(field sources); do
   curl -fsSL "https://raw.githubusercontent.com/$repo/$commit/$f" | diff - "$root/src/contracts/$(basename "$f")"
 done
 echo "✓ contracts match $(field tag) ($(field sha256 | cut -c1-12)…)"
+
+# The private item API uses a separate snapshot, including the Location matcher.
+items="$root/src/contracts/items"
+upstream="https://raw.githubusercontent.com/$repo/5e8de4f34662c49d52a9a2fc72fa1ab818cf2b76"
+for file in "$items"/*.json; do
+  name="$(basename "$file" .json)"
+  curl -fsSL "$upstream/lexicons/${name//./\/}.json" | diff - "$file"
+done
+for name in facets location; do
+  curl -fsSL "$upstream/src/$name.ts" | diff - "$items/$name.ts"
+done

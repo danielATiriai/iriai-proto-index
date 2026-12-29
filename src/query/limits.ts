@@ -48,3 +48,8 @@ export class Limits {
     for (const [k, v] of this.requests) if (v.windowStart !== minute) this.requests.delete(k)
   }
 }
+
+export class ItemLimits {
+  readonly queries = new Limits(600, 0)
+  readonly files = new Limits(3000, 0)
+}

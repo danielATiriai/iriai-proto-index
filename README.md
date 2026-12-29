@@ -6,7 +6,7 @@ Do not add or maintain specs or plans in this repository. Open or update a PR in
 
 Iriai's PlaceProto ingestion, index and query API for YC (slices 1.4 and 1.5; BUILD-003, 004, 005). It reads community calendar events and `app.iriai.proto.event` sidecars from Bluesky's public Jetstream, keeps every complete event-plus-sidecar pair in PostgreSQL, searches them there, and serves them through `app.iriai.proto.getEvent` and `app.iriai.proto.queryEvents`. The contracts are [iriai-proto v0.1.0](https://github.com/danielATiriai/iriai-proto/releases/tag/v0.1.0); the behaviour follows the PlaceProto specification §§4, 5 and 9.
 
-Access is **interim** (D-14): open, with no key, and per-caller rate limits.
+Event access is **interim** (D-14): open, with no key, and per-caller rate limits.
 
 ## Query API
 
@@ -29,6 +29,28 @@ GET /xrpc/_health
 - **Errors:** `InvalidRequest`, `InvalidCursor` and `CursorExpired` (400). `SidecarNotFound` and `EventNotFound` (404). `RateLimitExceeded` (429, with `Retry-After`). `ServiceUnavailable` (503, never an empty page when the index is down).
 
 The method lexicons (`getEvent`, `queryEvents`) are published in contracts v0.2.0 (BUILD-013). This service answers the shapes in the specification.
+
+## Private items on staging
+
+The query process reads each enabled space at startup and every minute. It uses a read-only member of that space on the staging PDS. The ingester and Postgres have no role in these reads. Leave all item settings empty in production. With no key configured, the private routes return 401 and the reader makes no requests.
+
+Send the space key in the `Authorization: Bearer` header on every GET, including files. Keep it out of URLs. Responses use `Cache-Control: private, no-store`. Each caller address can make 600 authenticated queries and 3,000 file requests per minute.
+
+- `/xrpc/app.iriai.proto.queryItems` returns `{ items, checkedAt, cursor? }`. Supply a radius with a point, a box, or an author. The coordinate, radius, box and author limits match `queryEvents`. All filters apply together. Repeat `author` or `kind` to select multiple DIDs or kinds (`post`, `place`, `event`). Only the attached Location puts an item in an area. A point alone can sort a box or account list.
+- `sort` accepts `newest`, `start` or `distance` (requires a point). An event-only request defaults to start order, other requests to newest. Missing values sort last and addresses break ties. `endingAfter` excludes events ending before the given datetime, using the start if the end is absent and keeping unscheduled events. `limit` defaults to 50 and accepts 1–100. Repeat the filters with the returned cursor. Restart paging on `CursorExpired` after a change or restart.
+- `/xrpc/app.iriai.proto.getItem?uri=at://did:plc:example/app.iriai.proto.post/example` returns one item or 404 `ItemNotFound`. The writer DID, collection and record key form the entire URI. The key selects the space even when the same URI exists in both.
+- An item has `uri`, `cid`, `owner`, `kind`, the original `value`, optional `location` with its own `uri`, `cid` and `value`, and `files`. Each file has a `cid` and a relative `url` under `/files/<writer DID>/<cid>`. Files support single byte ranges. The query service verifies the CID on first download and keeps up to 2 GB on temporary disk, evicting least recently used copies first. Files over 50 MB or no longer referenced return 404. Failed downloads or a CID mismatch return 502.
+
+Set `ITEM_READER` and `ITEM_PASSWORD` for the reader account. Use its main password because an app password cannot get a delegation token. `ITEM_PDS_URL` defaults to `https://pds.staging.iriai.app`. `PLC_URL` supplies the writer DID documents. Configure the test space first, then the real space, only after operator approval.
+
+| Setting | Test data | Real content |
+|---|---|---|
+| Space reference | `ITEM_TEST_SPACE` | `ITEM_REAL_SPACE` |
+| Space owner's DID | `ITEM_TEST_OWNER` | `ITEM_REAL_OWNER` |
+| Allowed writer DIDs, comma-separated | `ITEM_TEST_ACCOUNTS` | `ITEM_REAL_ACCOUNTS` |
+| Distinct secret bearer key | `ITEM_TEST_KEY` | `ITEM_REAL_KEY` |
+
+Each read replaces one in-memory list. A failed read keeps the previous list. Health reports `spaces` with a `checkedAt` and an alert after ten minutes per active space. The acceptance script requires each read to be under two minutes old. Until the first read and after an hour without success, queries and files return 503 `NotReady`. A confirmed removal or an unconfigured writer returns 403 `AccountNotServed`. To withdraw service, empty the account lists first and leave keys, space references and owners in place for seven days so clients can clear their copies.
 
 ## Change stream
 
@@ -83,3 +105,5 @@ node scripts/stream-check.mjs [host]       # spike 3: stop, restart and replay o
 The **Acceptance** workflow runs the live check from GitHub against `https://query.iriai.app` (or another URL): it lists every sidecar the steward has published from its PDS, then checks that queryEvents near Peace Plaza returns exactly those events, nearest first and earliest first, a few per page, and that getEvent and the health report answer. The check fails when `ingestion.lagSeconds` is over 300, null or missing. Run by hand with `--commit`, it also fails unless `revision` is that commit.
 
 `contracts/` is vendored from the v0.1.0 release bundle (SHA-256 in `contracts/SOURCE.json`). `src/contracts/location.ts` and `sidecar.ts` are copies of the release's source files. CI checks both against the release. To move to a new contracts release, replace them and update `SOURCE.json`.
+
+The separate item contracts under `src/contracts/items/` come from [iriai-proto 5e8de4f3](https://github.com/danielATiriai/iriai-proto/tree/5e8de4f34662c49d52a9a2fc72fa1ab818cf2b76). The contract check compares the schema files, matcher and Location helper to that commit. The local `contracts.ts` loads only the schemas used here. The item tests use invented data and print elapsed time and RSS change for a 1,000-item read.
