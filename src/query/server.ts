@@ -8,14 +8,19 @@ import { todayPgP95 } from '../search/stats.js'
 import { CHECKPOINT } from '../ingest/ingester.js'
 import { readCheckpoint } from '../ingest/store.js'
 import { CursorError } from './cursor.js'
-import { Limits } from './limits.js'
+import type { Space } from '../space/index.js'
+import { queryItems, getItem } from './items.js'
+import { sendFile, type FileCache } from './files.js'
+import { Limits, ItemLimits } from './limits.js'
 import { InvalidRequest, parseEventQuery } from './params.js'
 import { XrpcError, getEvent, probeNewSession, queryEvents, type QueryDeps, type Search } from './service.js'
 
 const contracts = JSON.parse(readFileSync(`${contractsRoot}SOURCE.json`, 'utf8')) as { tag: string; sha256: string }
-const ACCESS = 'Interim: open access with no key and per-caller rate limits (D-14). A project key and higher limits come with MVP.'
+const ACCESS = 'Event queries are open with per-caller limits. Item queries and files require a space key.'
 
 export interface ServerDeps {
+  spaces?: Space[]
+  cache?: FileCache
   db: Db
   search: Search
   serviceId: string
@@ -30,11 +35,20 @@ export interface ServerDeps {
 
 export function createQueryServer(deps: ServerDeps) {
   const limits = new Limits(deps.rateLimitPerMinute, deps.pagingSessionsPerHour)
+  const itemLimits = new ItemLimits()
   const ns = config.namespace
 
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const caller = callerOf(req)
+    const file = url.pathname.startsWith('/files/')
+    const list = url.pathname === `/xrpc/${ns}.queryItems`
+    const privateRoute = file || list || url.pathname === `/xrpc/${ns}.getItem`
+    if (privateRoute) {
+      res.setHeader('cache-control', 'private, no-store')
+      res.setHeader('access-control-allow-origin', '*')
+      res.setHeader('access-control-allow-headers', 'Authorization, Range')
+    }
     try {
       if (req.method === 'OPTIONS') return send(res, 204, null)
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new XrpcError(405, 'MethodNotSupported', 'use GET')
@@ -42,7 +56,7 @@ export function createQueryServer(deps: ServerDeps) {
         case '/':
           return send(res, 200, {
             service: 'Iriai PlaceProto query service',
-            methods: [`${ns}.getEvent`, `${ns}.queryEvents`],
+            methods: [`${ns}.getEvent`, `${ns}.queryEvents`, `${ns}.getItem`, `${ns}.queryItems`],
             contracts: { repository: 'danielATiriai/iriai-proto', ...contracts },
             access: ACCESS,
             health: '/xrpc/_health',
@@ -52,6 +66,14 @@ export function createQueryServer(deps: ServerDeps) {
           return send(res, 200, await health(deps))
       }
 
+      if (privateRoute) {
+        const space = deps.spaces?.find(s => req.headers.authorization === 'Bearer ' + s.config.key)
+        if (!space) throw new XrpcError(401, 'AuthRequired', 'app key required')
+        const wait = (file ? itemLimits.files : itemLimits.queries).request(caller)
+        if (wait) throw new XrpcError(429, 'RateLimitExceeded', 'slow down', wait)
+        if (file) return sendFile(res, await deps.cache!.read(space, url.pathname, req.headers.range))
+        return send(res, 200, list ? queryItems(space, url.searchParams) : getItem(space, url.searchParams))
+      }
       const wait = limits.request(caller)
       if (wait > 0) throw new XrpcError(429, 'RateLimitExceeded', 'too many requests; slow down', wait)
       const q: QueryDeps = {
@@ -74,7 +96,8 @@ export function createQueryServer(deps: ServerDeps) {
       if (err instanceof InvalidRequest || err instanceof CursorError) {
         return send(res, 400, { error: err.error, message: err.message })
       }
-      console.error(`${req.method} ${url.pathname} failed:`, err)
+      if (privateRoute) console.error('private request failed')
+      else console.error(`${req.method} ${url.pathname} failed:`, err)
       return send(res, 500, { error: 'InternalServerError', message: 'unexpected error' })
     }
   })
@@ -133,6 +156,8 @@ async function health(deps: ServerDeps): Promise<Record<string, unknown>> {
     out.search = { unavailable: true }
   }
   out.index = await probeNewSession(search)
+  const active = deps.spaces?.filter(s => s.config.accounts.length)
+  if (active?.length) out.spaces = active.map(s => s.health())
   return { ...out, ...(deps.health?.() ?? {}) }
 }
 
@@ -157,7 +182,7 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.statusCode = status
   res.setHeader('access-control-allow-origin', '*')
   res.setHeader('access-control-allow-methods', 'GET, HEAD, OPTIONS')
-  res.setHeader('cache-control', 'no-store')
+  if (!res.hasHeader('cache-control')) res.setHeader('cache-control', 'no-store')
   if (body === null) return void res.end()
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.end(JSON.stringify(body))

@@ -1,0 +1,265 @@
+{
+  "lexicon": 1,
+  "id": "app.iriai.proto.defs",
+  "description": "Shared links, images and videos.",
+  "defs": {
+    "image": {
+      "type": "object",
+      "description": "A picture stored as a blob in the repository's PDS.",
+      "required": [
+        "image"
+      ],
+      "properties": {
+        "image": {
+          "type": "blob",
+          "accept": [
+            "image/*"
+          ],
+          "description": "The picture."
+        },
+        "alt": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Text alternative for accessibility."
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 128,
+          "knownValues": [
+            "app.iriai.proto.defs#flyer",
+            "app.iriai.proto.defs#photo",
+            "app.iriai.proto.defs#logo"
+          ],
+          "description": "What the picture is for."
+        },
+        "aspectRatio": {
+          "type": "ref",
+          "ref": "#aspectRatio",
+          "description": "Proportions for display."
+        }
+      }
+    },
+    "video": {
+      "type": "object",
+      "description": "A video stored as a blob in the repository's PDS, with an optional poster picture.",
+      "required": [
+        "video"
+      ],
+      "properties": {
+        "video": {
+          "type": "blob",
+          "accept": [
+            "video/*"
+          ],
+          "description": "The video."
+        },
+        "poster": {
+          "type": "blob",
+          "accept": [
+            "image/*"
+          ],
+          "description": "A still picture shown before the video plays."
+        },
+        "alt": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Text alternative for accessibility."
+        },
+        "aspectRatio": {
+          "type": "ref",
+          "ref": "#aspectRatio",
+          "description": "Proportions for display."
+        }
+      }
+    },
+    "externalImage": {
+      "type": "object",
+      "description": "A picture kept outside the repository, named by its address.",
+      "required": [
+        "uri",
+        "cid",
+        "mimeType",
+        "size"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string",
+          "format": "uri",
+          "description": "Where the file is."
+        },
+        "cid": {
+          "type": "string",
+          "format": "cid",
+          "description": "CID of the file's bytes (CIDv1, raw, sha-256), the form of a blob's ref, so a reader can check the bytes it fetched."
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "The file's media type."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The file's size in bytes."
+        },
+        "alt": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Text alternative for accessibility."
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 128,
+          "knownValues": [
+            "app.iriai.proto.defs#flyer",
+            "app.iriai.proto.defs#photo",
+            "app.iriai.proto.defs#logo"
+          ],
+          "description": "What the picture is for."
+        },
+        "aspectRatio": {
+          "type": "ref",
+          "ref": "#aspectRatio",
+          "description": "Proportions for display."
+        }
+      }
+    },
+    "externalVideo": {
+      "type": "object",
+      "description": "A video kept outside the repository, named by its address, with an optional poster picture, stored as a blob or named by its address.",
+      "required": [
+        "uri",
+        "cid",
+        "mimeType",
+        "size"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string",
+          "format": "uri",
+          "description": "Where the file is."
+        },
+        "cid": {
+          "type": "string",
+          "format": "cid",
+          "description": "CID of the file's bytes (CIDv1, raw, sha-256), the form of a blob's ref, so a reader can check the bytes it fetched."
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "The file's media type."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The file's size in bytes."
+        },
+        "poster": {
+          "type": "blob",
+          "accept": [
+            "image/*"
+          ],
+          "description": "A still picture shown before the video plays."
+        },
+        "externalPoster": {
+          "type": "ref",
+          "ref": "#externalFile",
+          "description": "A still picture shown before the video plays, named by its address."
+        },
+        "alt": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Text alternative for accessibility."
+        },
+        "aspectRatio": {
+          "type": "ref",
+          "ref": "#aspectRatio",
+          "description": "Proportions for display."
+        }
+      }
+    },
+    "externalFile": {
+      "type": "object",
+      "description": "A file kept outside the repository, named by its address.",
+      "required": [
+        "uri",
+        "cid",
+        "mimeType",
+        "size"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string",
+          "format": "uri",
+          "description": "Where the file is."
+        },
+        "cid": {
+          "type": "string",
+          "format": "cid",
+          "description": "CID of the file's bytes (CIDv1, raw, sha-256), the form of a blob's ref, so a reader can check the bytes it fetched."
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "The file's media type."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The file's size in bytes."
+        }
+      }
+    },
+    "aspectRatio": {
+      "type": "object",
+      "required": [
+        "width",
+        "height"
+      ],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Relative width."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Relative height."
+        }
+      },
+      "description": "Relative width and height in the same units."
+    },
+    "flyer": {
+      "type": "token",
+      "description": "An event's flyer."
+    },
+    "photo": {
+      "type": "token",
+      "description": "A photo."
+    },
+    "logo": {
+      "type": "token",
+      "description": "A logo."
+    },
+    "link": {
+      "type": "object",
+      "description": "A link with an optional display name.",
+      "required": [
+        "uri"
+      ],
+      "properties": {
+        "uri": {
+          "type": "string",
+          "format": "uri",
+          "description": "Destination of the link."
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 640,
+          "description": "Display label for the link."
+        }
+      }
+    }
+  }
+}

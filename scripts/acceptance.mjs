@@ -121,6 +121,12 @@ console.log(`\nHealth: ${JSON.stringify(health)}`)
 check(health.index?.ok === true, `index reachable (backend: ${health.index?.backend ?? 'not reported'})`)
 if (expectedCommit === undefined) console.log(`  revision: ${shown(health.revision)}`)
 else check(health.revision === expectedCommit, `revision is ${shown(health.revision)} (expected ${expectedCommit})`)
+if (health.spaces !== undefined) {
+  check(Array.isArray(health.spaces) && health.spaces.length > 0 && health.spaces.every(s => {
+    const age = Date.now() - Date.parse(s?.checkedAt)
+    return age >= 0 && age < 120_000
+  }), 'each configured space was read less than two minutes ago')
+}
 const lag = health.ingestion?.lagSeconds
 check(typeof lag === 'number' && lag <= MAX_LAG_SECONDS, `ingestion.lagSeconds is ${shown(lag)} (at most ${MAX_LAG_SECONDS})`)
 

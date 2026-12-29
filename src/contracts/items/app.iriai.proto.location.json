@@ -1,0 +1,37 @@
+{
+  "lexicon": 1,
+  "id": "app.iriai.proto.location",
+  "description": "Geographic association for one item.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "any",
+      "description": "Stored beside the subject with the same repository and record key.",
+      "record": {
+        "type": "object",
+        "description": "An item with or without a known position.",
+        "required": [
+          "subject"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "Full AT URI of the item with its repository DID.",
+            "format": "at-uri"
+          },
+          "location": {
+            "type": "union",
+            "closed": false,
+            "refs": [
+              "community.lexicon.location.geo",
+              "community.lexicon.location.address",
+              "community.lexicon.location.fsq",
+              "community.lexicon.location.hthree"
+            ],
+            "description": "The location offered for geographic discovery."
+          }
+        }
+      }
+    }
+  }
+}

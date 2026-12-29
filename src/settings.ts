@@ -1,3 +1,5 @@
+import { isValidDid } from '@atproto/syntax'
+import type { SpaceConfig } from './space/client.js'
 import { BUCKETS_MS } from './search/stats.js'
 /** events.iriai.app, the steward account that publishes the seed events (BUILD-006). */
 export const STEWARD_DID = 'did:plc:kd5s7zyp7nje43ievnqhgzrr'
@@ -90,4 +92,27 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name]
   if (!value) throw new Error(`${name} is not set`)
   return value
+}
+
+/** The account lists can be emptied before withdrawing the app keys. */
+export function itemSettings(env: NodeJS.ProcessEnv) {
+  const spaces: SpaceConfig[] = []
+  for (const prefix of ['ITEM_REAL', 'ITEM_TEST']) {
+    const key = env[prefix + '_KEY']
+    if (!key) continue
+    const space = required(env, prefix + '_SPACE')
+    const owner = required(env, prefix + '_OWNER')
+    const accounts = [...new Set((env[prefix + '_ACCOUNTS'] ?? '').split(',').map(s => s.trim()).filter(Boolean))]
+    if (!isValidDid(owner) || accounts.some(a => !isValidDid(a)) || /\s/.test(key) ||
+        spaces.some(s => s.key === key || s.space === space)) throw new Error('invalid item settings')
+    spaces.push({ key, space, owner, accounts })
+  }
+  if (!spaces.length) return
+  const active = spaces.some(s => s.accounts.length)
+  return {
+    spaces,
+    identifier: active ? required(env, 'ITEM_READER') : '',
+    password: active ? required(env, 'ITEM_PASSWORD') : '',
+    pds: env.ITEM_PDS_URL ?? 'https://pds.staging.iriai.app',
+  }
 }

@@ -1,0 +1,125 @@
+{
+  "lexicon": 1,
+  "id": "app.iriai.proto.place",
+  "description": "A single visitable site.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "One site of a business, venue or landmark.",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "description": "One site of a business, venue or landmark.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Display name of the site.",
+            "maxLength": 640,
+            "maxGraphemes": 64
+          },
+          "description": {
+            "type": "string",
+            "description": "What visitors can find here.",
+            "maxLength": 20000,
+            "maxGraphemes": 2000
+          },
+          "address": {
+            "type": "ref",
+            "ref": "community.lexicon.location.address",
+            "description": "Written address for visitors. Map positions come from Location."
+          },
+          "uris": {
+            "type": "array",
+            "description": "Website, booking and contact links.",
+            "items": {
+              "type": "ref",
+              "ref": "app.iriai.proto.defs#link"
+            }
+          },
+          "hours": {
+            "type": "ref",
+            "ref": "#hours",
+            "description": "Regular opening hours."
+          },
+          "media": {
+            "type": "array",
+            "description": "Images and videos in display order.",
+            "items": {
+              "type": "union",
+              "closed": false,
+              "refs": [
+                "app.iriai.proto.defs#image",
+                "app.iriai.proto.defs#video",
+                "app.iriai.proto.defs#externalImage",
+                "app.iriai.proto.defs#externalVideo"
+              ]
+            }
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "When the publisher created the record.",
+            "format": "datetime"
+          }
+        }
+      }
+    },
+    "hours": {
+      "type": "object",
+      "description": "Weekly opening schedule.",
+      "properties": {
+        "timezone": {
+          "type": "string",
+          "description": "IANA time zone of the site.",
+          "maxLength": 64
+        },
+        "periods": {
+          "type": "array",
+          "description": "Opening intervals in a typical week.",
+          "items": {
+            "type": "ref",
+            "ref": "#period"
+          }
+        },
+        "text": {
+          "type": "string",
+          "description": "Hours as written by the source.",
+          "maxLength": 3000
+        },
+        "checkedAt": {
+          "type": "string",
+          "description": "When the source was last checked.",
+          "format": "datetime"
+        }
+      }
+    },
+    "period": {
+      "type": "object",
+      "description": "An interval starting on one local day.",
+      "required": [
+        "day",
+        "opens"
+      ],
+      "properties": {
+        "day": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 6,
+          "description": "Weekday starting with Sunday at zero."
+        },
+        "opens": {
+          "type": "string",
+          "description": "Opening time in local HH:MM.",
+          "maxLength": 5
+        },
+        "closes": {
+          "type": "string",
+          "description": "Local HH:MM. A time before opening falls on the following day.",
+          "maxLength": 5
+        }
+      }
+    }
+  }
+}

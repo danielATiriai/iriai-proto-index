@@ -6,7 +6,10 @@ import { createQueryServer } from './query/server.js'
 import { SearchControl, controlPool } from './search/control.js'
 import { PostgresBackend, searchPool } from './search/postgres.js'
 import { SearchStats } from './search/stats.js'
-import { loadSettings } from './settings.js'
+import { Space } from './space/index.js'
+import { accountServer } from './space/client.js'
+import { FileCache } from './query/files.js'
+import { itemSettings, loadSettings } from './settings.js'
 
 // One image, two Railway services: ROLE=ingester reads Jetstream and keeps
 // the index; ROLE=query serves getEvent and queryEvents. ROLE=all runs both
@@ -33,6 +36,21 @@ if (settings.role !== 'query') {
 const stats = settings.role !== 'ingester' ? new SearchStats(db, log) : undefined
 stats?.start()
 
+const items = settings.role === 'ingester' ? undefined : itemSettings(process.env)
+const spaces: Space[] = []
+let cache: FileCache | undefined
+let timer: NodeJS.Timeout | undefined
+if (items) {
+  const open = accountServer(items.pds, settings.plcUrl, items.identifier, items.password)
+  cache = new FileCache()
+  for (const config of items.spaces) spaces.push(new Space(config, open, log))
+  const refresh = () => {
+    for (const space of spaces) void space.refresh().then(() => cache?.prune()).catch(() => log('space upkeep failed'))
+  }
+  refresh()
+  timer = setInterval(refresh, 60_000)
+}
+
 const ingestionHealth = () => (ingester ? { ingester: { healthy: ingester.healthy, ...ingester.status, scale: ingester.scale.last ?? null } } : {})
 const server =
   settings.role === 'ingester'
@@ -52,13 +70,16 @@ const server =
         },
         ...settings,
         health: ingestionHealth,
+        spaces, cache,
       })
 server.listen(settings.port, () => log(`listening on ${settings.port}`))
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, async () => {
     log(`${signal}: stopping`)
+    clearInterval(timer)
     server.close()
+    cache?.close()
     await ingester?.stop()
     stats?.stop()
     await stats?.flush().catch(() => {})
