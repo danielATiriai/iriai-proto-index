@@ -93,7 +93,11 @@ export class PublicItems {
     }
     const distance = q.radiusMeters || q.sort === 'distance'
       ? `arc_m(lat,lon,${bind(q.latitude)},${bind(q.longitude)})` : ''
-    if (q.radiusMeters) filters.push(distance + ' <= ' + bind(q.radiusMeters))
+    if (q.radiusMeters) {
+      const span = q.radiusMeters / 111195
+      filters.push(`lat between ${bind(q.latitude! - span)} and ${bind(q.latitude! + span)}`,
+        distance + ' <= ' + bind(q.radiusMeters))
+    }
     const sort = q.sort === 'distance' ? distance : q.sort === 'start' ? 'starts' : '-created'
     const rank = `coalesce(${sort},'Infinity'::float8)`
     if (cursor) {

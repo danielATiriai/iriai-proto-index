@@ -7,7 +7,7 @@ import { cidForLex } from '@atproto/lex-cbor'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { databaseUrl, freshDb } from './support.js'
-import { PublicPds, type Path } from '../src/public/pds.js'
+import { Inactive, PublicPds, type Path } from '../src/public/pds.js'
 import { PublicListener } from '../src/public/listener.js'
 import { PublicItems } from '../src/query/public.js'
 import { DailyLimit } from '../src/query/limits.js'
@@ -54,10 +54,10 @@ async function publisher(did: string, collection: string, value: object) {
   const state = {
     did, repo, key, records, server: 'https://' + did.slice(8) + '.example',
     paused: false, head: '', override: undefined as Buffer | undefined,
-    async write(value?: object, rkey = 'a') {
-      const name = collection + '/' + rkey
+    async write(value?: object, rkey = 'a', target = collection) {
+      const name = target + '/' + rkey
       const action = !value ? WriteOpAction.Delete : records.has(name) ? WriteOpAction.Update : WriteOpAction.Create
-      const op = value ? { ...create(collection, value, rkey), action } : { action, collection, rkey }
+      const op = value ? { ...create(target, value, rkey), action } : { action, collection: target, rkey }
       if (!value) records.delete(name)
       state.repo = await state.repo.applyWrites([op as RecordWriteOp], state.key)
     },
@@ -228,6 +228,70 @@ test('signed discovery, hints, missing reports, account moves, deletion and rest
   assert.deepEqual(await list(), [])
 })
 
+test('only verified deletions break Location continuity across missed reports', { skip: !databaseUrl }, async t => {
+  const db = await freshDb('public_continuity')
+  t.after(() => db.end())
+  const s = await publisher(alice, post, fields)
+  const pds = network(s)
+  const listener = new PublicListener(db, pds, () => {})
+  const api = new PublicItems(db, pds, [])
+  const one = () => api.get(params('uri=' + uri))
+  await listener.round()
+  const location = (await one()).location!
+  const edited = { ...fields, createdAt: '2026-12-21T12:00:00Z' }
+  await s.write(edited)
+  await listener.round()
+  assert.equal((await one()).location?.cid, location.cid)
+
+  // Both stream reports are lost. A comparison observes the gap.
+  await s.write()
+  await listener.round()
+  await assert.rejects(one(), { status: 404 })
+  await s.write({ ...fields, createdAt: '2026-12-22T12:00:00Z' })
+  await listener.round()
+  assert.equal((await one()).location, undefined)
+
+  // Removing the Location itself ends the block, even for identical bytes.
+  await s.write()
+  await s.write(undefined, 'a', locationNsid)
+  await listener.round()
+  await s.write(fields)
+  await s.write(location.value, 'a', locationNsid)
+  await listener.round()
+  assert.equal((await one()).location?.cid, location.cid)
+  assert.equal((await api.list(params(area))).items.length, 1)
+
+  // If neither source saw the gap, the current pair looks like an edit.
+  await s.write()
+  await s.write(edited)
+  await listener.round()
+  assert.equal((await one()).location?.cid, location.cid)
+})
+
+test('withdrawn public files leave disk on rejection and on periodic pruning', { skip: !databaseUrl }, async t => {
+  const db = await freshDb('public_cache')
+  const cache = new FileCache()
+  t.after(async () => { cache.close(); await db.end() })
+  const s = await publisher(alice, post, fields)
+  const pds = network(s)
+  const listener = new PublicListener(db, pds, () => {})
+  const api = new PublicItems(db, pds, [])
+  await listener.round()
+  const file = (await api.get(params('uri=' + uri))).files[0].url
+  const downloads = t.mock.method(pds, 'blob')
+  await cache.read(api, file)
+  for (const prune of [true, false]) {
+    await s.write()
+    await listener.round()
+    if (prune) await cache.prune()
+    else await assert.rejects(cache.read(api, file), { status: 404 })
+    await s.write(fields)
+    await listener.round()
+    await cache.read(api, file)
+  }
+  assert.equal(downloads.mock.callCount(), 3)
+})
+
 test('key selects a separate source for lists, addresses and cached files', { skip: !databaseUrl }, async t => {
   const db = await freshDb('public_routes')
   t.after(() => db.end())
@@ -318,7 +382,37 @@ test('public cursor survives other publications, including ties', { skip: !datab
   assert.deepEqual(seen, ['a', 'b', 'c'].map(key => address(alice, post, key)))
 })
 
-test('off leaves the event stream alone and restarting collection catches up', { skip: !databaseUrl }, async t => {
+test('an explicit RepoNotFound hides an account, a generic failure does not', async () => {
+  const missing = new PublicPds('', async () => Response.json({ error: 'RepoNotFound' }, { status: 404 }))
+  await assert.rejects(missing.head('https://example.test', alice), Inactive)
+  const broken = new PublicPds('', async () => Response.json({}, { status: 404 }))
+  await assert.rejects(broken.head('https://example.test', alice), /account lookup failed/)
+})
+
+test('a fresh cursor on an empty page ends the listing', async () => {
+  let count = 0
+  const pds = new PublicPds('', async () => Response.json({ records: [], cursor: String(++count) }))
+  for await (const _row of pds.list('https://example.test', alice, post)) assert.fail()
+  assert.equal(count, 1)
+})
+
+test('failed initial comparisons cannot become ready on stream progress alone', { skip: !databaseUrl }, async t => {
+  const db = await freshDb('public_initial')
+  t.after(() => db.end())
+  const s = await publisher(alice, post, fields)
+  s.paused = true
+  const pds = network(s)
+  const listener = new PublicListener(db, pds, () => {})
+  await listener.round()
+  await db.query("insert into checkpoints(name,cursor) values ('items-stream',$1)", [Date.now()])
+  const api = new PublicItems(db, pds, [])
+  assert.equal((await api.status()).ready, false)
+  s.paused = false
+  await listener.round()
+  assert.equal((await api.status()).ready, true)
+})
+
+test('off and an endless public listing both leave ordinary stream events running', { skip: !databaseUrl }, async t => {
   const db = await freshDb('public_stream')
   const settings = loadSettings({ ROLE: 'ingester', DATABASE_URL: databaseUrl, APPROVED_ACCOUNTS: '' })
   const publisherState = await publisher(alice, post, fields)
@@ -355,10 +449,46 @@ test('off leaves the event stream alone and restarting collection catches up', {
   assert.ok(wanted.includes(post))
   await listener.round()
   assert.equal((await api.get(new URLSearchParams({ uri }))).value.text, 'original')
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let pages = 0
+  const endless = new PublicPds('', async () => {
+    await gate
+    const rkey = String(1000 - ++pages)
+    return Response.json({ records: [{ uri: address(bob, post, rkey), cid: rkey }], cursor: rkey })
+  })
+  const identity = pds.identity.bind(pds)
+  const head = pds.head.bind(pds)
+  const list = pds.list.bind(pds)
+  pds.identity = did => did === bob ? Promise.resolve({ server: 'https://bob.example', key: 'test' }) : identity(did)
+  pds.head = (server, did) => did === bob ? Promise.resolve('3m22222222222') : head(server, did)
+  pds.list = async function* (server, did, collection) {
+    if (did !== bob) yield* list(server, did, collection)
+    else if (collection === post) yield* endless.list(server, did, collection)
+  }
   await publisherState.write({ ...fields, text: 'new' })
-  send({ data: JSON.stringify({ ...hint, time_us: Date.now() * 1000 }) })
+  const now = Date.now() * 1000
+  send({ data: JSON.stringify({ ...hint, did: bob, time_us: now }) })
+  send({ data: JSON.stringify({ ...hint, time_us: now + 1 }) })
+  send({ data: JSON.stringify({ ...hint, did: carol, time_us: now + 2,
+    commit: { ...hint.commit, collection: event, operation: 'create', cid: 'event',
+      record: { $type: event, name: 'Meeting', createdAt } } }) })
+  try {
+    for (let i = 0; i < 200; i++) {
+      if (ingester.status.handled === 3 && (await api.get(params('uri=' + uri))).value.text === 'new') break
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(ingester.status.handled, 3)
+    assert.equal((await api.get(params('uri=' + uri))).value.text, 'new')
+    assert.equal((await db.query('select cid from records where uri=$1', [address(carol, event)])).rows[0].cid, 'event')
+  } finally {
+    release()
+  }
   await ingester.stop()
-  assert.equal((await api.get(new URLSearchParams({ uri }))).value.text, 'new')
+  assert.equal(pages, 100)
+  await listener.round()
+  assert.equal(pages, 200)
+  assert.equal((await api.status()).ready, true)
 })
 
 test('a restored PDS must advance past the signed deletion unless the index itself was lost',

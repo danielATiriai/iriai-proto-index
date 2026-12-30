@@ -22,7 +22,7 @@ export class Inactive extends Error {}
 
 const inactiveErrors = new Set([
   'AccountDeactivated', 'AccountTakedown', 'AccountSuspended',
-  'RepoTakendown', 'RepoDeactivated', 'RepoSuspended', 'RepoDeleted',
+  'RepoTakendown', 'RepoDeactivated', 'RepoSuspended', 'RepoDeleted', 'RepoNotFound',
 ])
 
 function rpc(server: string, method: string, params: Record<string, string>) {
@@ -83,14 +83,19 @@ export class PublicPds {
 
   private async *pages(server: string, method: string, params: Record<string, string>) {
     const seen = new Set<string>()
-    for (;;) {
+    const listing = method === 'repo.listRecords'
+    for (let pageNumber = 0; !listing || pageNumber < 100; pageNumber++) {
       const page = await this.json(rpc(server, method, params))
+      const rows = listing ? page.records : page.repos
+      if (!Array.isArray(rows) || rows.length > Number(params.limit)) throw new Error('bad page')
+      if (!rows.length) return
       yield page
       if (page.cursor == null || page.cursor === '') return
-      if (typeof page.cursor !== 'string' || seen.has(page.cursor)) throw new Error('bad cursor')
+      if (typeof page.cursor !== 'string' || page.cursor.length > 4096 || seen.has(page.cursor)) throw new Error('bad cursor')
       seen.add(page.cursor)
       params.cursor = page.cursor
     }
+    throw new Error('page limit exceeded')
   }
 
   async *discover() {

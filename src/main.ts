@@ -51,8 +51,14 @@ let timer: NodeJS.Timeout | undefined
 if (items) {
   const open = accountServer(items.pds, settings.plcUrl, items.identifier, items.password)
   for (const config of items.spaces) spaces.push(new Space(config, open, log))
+}
+if (cache) {
+  let pruning = false
   const refresh = () => {
-    for (const space of spaces) void space.refresh().then(() => cache?.prune()).catch(() => log('space upkeep failed'))
+    for (const space of spaces) void space.refresh().then(() => cache.pruneSpaces()).catch(() => log('space upkeep failed'))
+    if (pruning) return
+    pruning = true
+    void cache.prune().catch(() => log('file upkeep failed')).finally(() => { pruning = false })
   }
   refresh()
   timer = setInterval(refresh, 60_000)

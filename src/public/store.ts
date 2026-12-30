@@ -12,6 +12,7 @@ export interface Account {
   server: string | null
   signing_key: string | null
   inactive: boolean
+  capped: boolean
   rev: string | null
   compared: string | null
   checked_at: Date | null
@@ -29,9 +30,12 @@ export async function account(db: Db, did: string) {
 
 // The event pipeline can replace unsigned listings, even on account rebuild.
 // Namespace both keys so neither pipeline can consume or overwrite the other's state.
+// Older tombstones stay on disk. The account revision already rejects their
+// replays, so only equal-revision conflicts require a tombstone in memory.
 export async function stored(db: Db, did: string) {
   const { rows } = await db.query<Change>(`select substr(collection,6) as collection,rkey,cid,value,rev
-    from records where did=$1 and collection like 'item:%'`, [did])
+    from records where did=$1 and collection like 'item:%'
+      and (not deleted or rev=(select rev from item_accounts where did=$1))`, [did])
   return new Map(rows.map(r => [pathOf(r), r]))
 }
 
@@ -49,18 +53,20 @@ function document(item: Item) {
 
 function project(did: string, records: Map<string, Change>, blocked: Record<string, string>, log: (s: string) => void) {
   const live = [...records.values()].filter((r): r is Change & Row => !!r.cid && !!r.value)
-  if (!live.some(r => r.collection === eventSidecarNsid
+  const witness = live.find(r => r.collection === eventSidecarNsid
     ? validateEventSidecar(r.value, { repo: did }).ok
-    : own.includes(r.collection) && validRow(did, r))) return []
+    : own.includes(r.collection) && validRow(did, r))
+  if (!witness) return { witness, items: [] as Item[] }
   const rows = live.filter(r => r.collection !== locationNsid || blocked[String(r.value.subject)] !== r.cid)
-  return assembleItems(did, rows, log).sort((a, b) => {
+  const items = assembleItems(did, rows, log).sort((a, b) => {
     const x = a.uri.split('/').pop()!, y = b.uri.split('/').pop()!
     return x === y ? (a.uri < b.uri ? -1 : 1) : x > y ? -1 : 1
   })
+  return { items, witness }
 }
 
 export async function publish(db: Db, state: Account, identity: Identity, records: Map<string, Change>,
-  changes: Change[], compared: string | null, now: number, log: (s: string) => void) {
+  changes: Change[], compared: string | null, now: number, log: (s: string) => void, capped: boolean, evicted: string[]) {
   const { did, blocked } = state
   let rev = state.rev
   if (compared && (!rev || compared > rev)) rev = compared
@@ -71,17 +77,40 @@ export async function publish(db: Db, state: Account, identity: Identity, record
     if ((state.rev && change.rev < state.rev) || (prior && (prior.rev > change.rev ||
         (prior.rev === change.rev && prior.cid !== change.cid)))) throw new Error('older or conflicting proof')
     if (!rev || change.rev > rev) rev = change.rev
-    if (change.collection !== locationNsid) {
+    if (change.collection !== locationNsid && !change.cid) {
       const uri = 'at://' + did + '/' + pathOf(change)
       const oldLocation = records.get(locationNsid + '/' + change.rkey)
-      if (oldLocation?.cid && oldLocation.value?.subject === uri &&
-          (!change.cid || (prior?.value && prior.value.createdAt !== change.value?.createdAt))) {
+      if (oldLocation?.cid && oldLocation.value?.subject === uri) {
         blocked[uri] = oldLocation.cid
       }
     }
   }
+  // A new snapshot alone cannot distinguish an edit (including createdAt)
+  // from reuse. Only proven absence breaks continuity. Process Location
+  // changes last so a joint deletion clears the block in either proof order.
+  const locations = new Map(changes.filter(c => c.collection === locationNsid).map(c => [c.rkey, c.cid]))
+  for (const uri of Object.keys(blocked)) {
+    const key = uri.slice(uri.lastIndexOf('/') + 1)
+    if (locations.has(key) && locations.get(key) !== blocked[uri]) delete blocked[uri]
+  }
+  for (const key of evicted) records.delete(key)
   for (const change of changes) records.set(pathOf(change), change)
-  const items = project(did, records, blocked, log)
+  const { items, witness } = project(did, records, blocked, log)
+  // Live records are bounded separately from deletion evidence. Allow
+  // one qualifying record for an otherwise community-only selection.
+  const prefix = 'at://' + did + '/'
+  const keep = new Set<string>()
+  let qualified = false
+  for (const item of items.slice(0, 5000)) {
+    keep.add(item.uri.slice(prefix.length))
+    if (item.location) keep.add(item.location.uri.slice(prefix.length))
+    if (item.location || item.kind !== 'event') qualified = true
+  }
+  if (!qualified && witness) keep.add(pathOf(witness))
+  for (const [key, row] of records) {
+    if (row.cid && !keep.has(key)) evicted.push(key)
+  }
+  const writes = changes.filter(row => !row.cid || keep.has(pathOf(row)))
   const client = await checkout(db)
   try {
     await client.query('begin')
@@ -90,14 +119,20 @@ export async function publish(db: Db, state: Account, identity: Identity, record
       compared=coalesce($5,compared), checked_at=coalesce($6,checked_at), inactive=false,
       blocked=$7, capped=$8, generation=generation+1 where did=$1 and generation=$9`,
     [did, identity.server, identity.key, rev, compared, compared ? new Date(now) : null,
-      blocked, items.length > 5000, state.generation])
+      blocked, capped || items.length > 5000, state.generation])
     if (!updated.rowCount) throw new Error('concurrent refresh')
-    if (changes.length) {
+    if (writes.length) {
       await client.query(`insert into records(uri,did,collection,rkey,cid,rev,value,deleted)
         select 'item:at://'||$1||'/'||collection||'/'||rkey,$1,'item:'||collection,rkey,cid,rev,value,cid is null
         from jsonb_to_recordset($2) as c(collection text,rkey text,cid text,rev text,value jsonb)
         on conflict(uri) do update set cid=excluded.cid,rev=excluded.rev,value=excluded.value,
-        deleted=excluded.deleted,updated_at=now()`, [did, JSON.stringify(changes)])
+        deleted=excluded.deleted,updated_at=now()`, [did, JSON.stringify(writes)])
+    }
+    if (evicted.length) {
+      await client.query('delete from records where did=$1 and not deleted and uri=any($2::text[])',
+        [did, evicted.map(key => 'item:at://' + did + '/' + key)])
+    }
+    if (changes.length || evicted.length) {
       await client.query('delete from items where did=$1', [did])
       await client.query('insert into items select * from jsonb_populate_recordset(null::items,$1)',
         [JSON.stringify(items.slice(0, 5000).map(document))])

@@ -1,8 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { databaseUrl, freshDb } from './support.js'
-import { PublicPds, type Change } from '../src/public/pds.js'
-import { account, publish } from '../src/public/store.js'
+import { PublicPds, type Path } from '../src/public/pds.js'
 import { PublicListener } from '../src/public/listener.js'
 import { PublicItems } from '../src/query/public.js'
 import { types } from '../src/space/records.js'
@@ -17,13 +16,33 @@ test('per-account cap keeps the highest 5000 keys and matching Locations', { ski
   const db = await freshDb('public_cap')
   t.after(() => db.end())
   const did = 'did:plc:many'
-  const changes: Change[] = []
-  for (let n = 0; n <= 5000; n++) {
-    const rkey = String(n).padStart(4, '0')
-    changes.push({ collection: post, rkey, cid: rkey, rev, value: { $type: post, createdAt: '2026-01-01T00:00:00Z' } },
-      { collection: locationNsid, rkey, cid: rkey, rev, value: { $type: locationNsid, subject: 'at://' + did + '/' + post + '/' + rkey } })
+  let proofs = 0
+  let listed = 0
+  class Many extends PublicPds {
+    async *discover() { yield did }
+    async identity() { return identity }
+    async head() { return rev }
+    async *list(_server: string, _did: string, collection: string) {
+      if (collection !== post && collection !== locationNsid) return
+      for (let n = 5000; n >= 0; n--) {
+        const rkey = String(n).padStart(4, '0')
+        listed++
+        yield { collection, rkey, cid: rkey }
+      }
+    }
+    async proof(_id: typeof identity, _did: string, { collection, rkey }: Path) {
+      proofs++
+      assert.notEqual(rkey, '0000')
+      const value = collection === post ? { $type: post, createdAt: '2026-01-01T00:00:00Z' }
+        : { $type: locationNsid, subject: 'at://' + did + '/' + post + '/' + rkey }
+      return { collection, rkey, cid: rkey, rev, value }
+    }
   }
-  await publish(db, await account(db, did), identity, new Map(), changes, rev, Date.now(), quiet)
+  const listener = new PublicListener(db, new Many(''), quiet)
+  await listener.round()
+  assert.equal(listed, 10001)
+  assert.equal(proofs, 10000)
+  assert.equal((await db.query("select count(*)::int as n from records where did=$1", [did])).rows[0].n, 10000)
   const { rows } = await db.query("select uri from items where doc ? 'location' order by uri")
   assert.equal(rows.length, 5000)
   assert.ok(rows[0].uri.endsWith('/0001'))
@@ -31,6 +50,32 @@ test('per-account cap keeps the highest 5000 keys and matching Locations', { ski
   const health = await new PublicItems(db, new PublicPds(''), []).health()
   assert.equal(health.accounts[0].capped, true)
 })
+
+test('a failed proof can resume at the same signed revision without publishing partial results',
+  { skip: !databaseUrl }, async t => {
+    const db = await freshDb('public_resume')
+    t.after(() => db.end())
+    let proofs = 0
+    class Interrupted extends PublicPds {
+      async *discover() { yield 'did:plc:retry' }
+      async identity() { return identity }
+      async head() { return rev }
+      async *list(_server: string, _did: string, collection: string) {
+        if (collection !== post) return
+        for (const rkey of ['c', 'b', 'a']) yield { collection, rkey, cid: rkey }
+      }
+      async proof(_id: typeof identity, _did: string, { collection, rkey }: Path) {
+        if (++proofs === 3) throw new Error('timeout')
+        return { collection, rkey, cid: rkey, rev, value: { $type: post, createdAt: '2026-01-01T00:00:00Z' } }
+      }
+    }
+    const listener = new PublicListener(db, new Interrupted(''), quiet)
+    await listener.round()
+    assert.equal((await db.query('select * from records')).rowCount, 0)
+    await listener.round()
+    assert.equal(proofs, 4)
+    assert.equal((await db.query('select * from items')).rowCount, 3)
+  })
 
 test('time area query and five-minute round with 50000 items and 1000 accounts', { skip: !databaseUrl }, async t => {
   const db = await freshDb('public_size')

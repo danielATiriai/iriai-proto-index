@@ -281,7 +281,7 @@ export class Ingester {
       this.log(`skipped event ${evt.kind} ${evt.did} at ${evt.time_us} after ${failed.tries} failures: ${failed.error}`)
     } else {
       try {
-        await this.items?.handle(evt)
+        await this.items?.enqueue(evt)
         await this.handler.handle(evt)
       } catch (err) {
         // An outage is retried for as long as it lasts; only other failures count toward a skip.

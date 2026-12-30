@@ -38,6 +38,8 @@ async function limited<T>(host: string, work: () => Promise<T>) {
   }
 }
 
+export class ResponseTooLarge extends Error {}
+
 export type Read = (url: URL, max: number, timeout?: number) => Promise<Response>
 
 // Resolve once per hop and pin the checked address while retaining the original
@@ -70,7 +72,7 @@ export function publicReader(resolve = lookup, request = get): Read {
         let size = 0
         for await (const chunk of response) {
           size += chunk.length
-          if (size > max) throw new Error('response too large')
+          if (size > max) throw new ResponseTooLarge('response too large')
           chunks.push(chunk)
         }
         return new Response(status === 204 || status === 304 ? null : Buffer.concat(chunks), {

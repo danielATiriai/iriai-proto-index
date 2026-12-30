@@ -8,6 +8,7 @@ import { isValidDid } from '@atproto/syntax'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { maxBytes } from '../space/records.js'
+import { ResponseTooLarge } from '../public/network.js'
 import type { PublicItems } from './public.js'
 import type { Space } from '../space/index.js'
 import { InvalidRequest } from './params.js'
@@ -49,7 +50,7 @@ async function download(response: Response, cid: string) {
   }
   const bytes = Buffer.concat(chunks)
   if (CID.createV1(0x55, await sha256.digest(bytes)).toString() !== cid) throw new Error()
-  const mime = response.headers.get('content-type')?.split(';')[0] ?? ''
+  const mime = response.headers.get('content-type')?.split(';')[0].trim() ?? ''
   const type = /^(image\/(jpeg|png|gif|avif|webp|bmp)|video\/(mp4|webm|ogg|quicktime))$/i.test(mime) ? mime : 'application/octet-stream'
   return { bytes, type }
 }
@@ -68,20 +69,43 @@ export class FileCache {
   }
 
   private remove(key: string, entry: Entry) {
+    if (this.entries.get(key) !== entry) return
     rmSync(entry.path, { force: true })
     this.used -= entry.size
     this.entries.delete(key)
   }
 
-  prune() {
-    for (const [key, entry] of this.entries) if ('files' in entry.space && !entry.space.files.has(entry.url)) this.remove(key, entry)
+  private async authorize(space: Space | PublicItems, key: string, owner: string, cid: string) {
+    const entry = this.entries.get(key)
+    try {
+      return await space.file(owner, cid)
+    } catch (err) {
+      if (entry) this.remove(key, entry)
+      throw err
+    }
+  }
+
+  pruneSpaces() {
+    for (const [key, entry] of this.entries) {
+      if ('files' in entry.space && !entry.space.files.has(entry.url)) this.remove(key, entry)
+    }
+  }
+
+  async prune() {
+    this.pruneSpaces()
+    // Snapshot the keys because a concurrent cache hit moves an entry to the end.
+    for (const [key, entry] of [...this.entries]) {
+      if ('files' in entry.space) continue
+      const [, , owner, cid] = entry.url.split('/')
+      await this.authorize(entry.space, key, owner, cid).catch(() => {})
+    }
   }
 
   async read(space: Space | PublicItems, url: string, range?: string): Promise<FileResult> {
     const [, , owner, cid, extra] = url.split('/')
     if (extra !== undefined || !owner || !isValidDid(owner) || !cid) throw new InvalidRequest('invalid file path')
-    const reader = await space.file(owner, cid)
     const key = JSON.stringify(['config' in space ? space.config.space : null, url])
+    const reader = await this.authorize(space, key, owner, cid)
     const cached = this.entries.get(key)
     if (cached) {
       this.entries.delete(key)
@@ -98,7 +122,7 @@ export class FileCache {
             if (!part.bytesRead) throw new Error('short file')
             offset += part.bytesRead
           }
-          await space.file(owner, cid)
+          await this.authorize(space, key, owner, cid)
           return { ...selection, bytes, type: cached.type }
         } finally {
           await handle.close()
@@ -106,7 +130,7 @@ export class FileCache {
       } catch (err) {
         if (err instanceof XrpcError) throw err
         if (this.entries.get(key) === cached) this.remove(key, cached)
-        await space.file(owner, cid)
+        await this.authorize(space, key, owner, cid)
       }
     }
     let fetchFile = this.pending.get(key)
@@ -117,7 +141,7 @@ export class FileCache {
     }
     try {
       const result = await fetchFile
-      await space.file(owner, cid) // a refresh may have withdrawn it during the fetch
+      await this.authorize(space, key, owner, cid) // a refresh may have withdrawn it during the fetch
       const size = result.bytes.length
       if (size <= this.budget && !this.entries.has(key)) {
         for (const [k, entry] of this.entries) {
@@ -138,6 +162,7 @@ export class FileCache {
       return { ...selection, type: result.type, bytes: result.bytes.subarray(selection.start, selection.start + selection.length) }
     } catch (err) {
       if (err instanceof XrpcError) throw err
+      if (err instanceof ResponseTooLarge) throw new XrpcError(404, 'FileNotFound', 'file unavailable')
       throw new XrpcError(502, 'FileUnavailable', 'file fetch failed')
     }
   }
