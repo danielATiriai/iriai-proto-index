@@ -44,6 +44,7 @@ The ingester collects public records by default on both copies. The query servic
 - An area search without `author` covers every served account. Unknown authors and those without a successful check for a day give empty lists or 404 by address. Inactive and hidden authors are omitted, with 403 if all requested authors are excluded. Public cursors continue past the last sort value and address. Deduplicate by URI when items change during paging.
 - `checkedAt` reports the latest stream progress or successful check round. Before initial discovery completes or after an hour without either source of progress, public reads return 503 `NotReady`. Keyed reads have their own clock.
 - Public files come from the writer's current server over HTTPS. The shared cache checks visibility on every request. Only recognized image and video types are served inline. SVG and other formats download as attachments.
+- Public file responses share 100 MB of buffer space until they finish or disconnect. A cache miss reserves 50 MB, allowing at most two simultaneous downloads plus temporary copies during verification. Requests that do not fit get 503 and can retry. Cached HEAD requests use only metadata.
 - Per address, public reads allow 600 queries and 3,000 files per minute. Excess requests receive 429. `ITEM_GB_PER_DAY` defaults to 5 decimal GB across public queries and files. Files stop at 80% and queries at 100%, each with a logged alert and 503 until midnight UTC. The counter resets on restart. Keyed reads are independent.
 
 ### Controls and rollback

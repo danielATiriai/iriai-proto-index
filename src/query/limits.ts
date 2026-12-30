@@ -80,6 +80,15 @@ export class DailyLimit {
     return true
   }
 
+  // Undo a failed read only on the day that paid for it.
+  reserveFile(size: number) {
+    if (!this.allow(true, size)) return
+    const day = this.day
+    return () => {
+      if (this.day === day) this.used -= size
+    }
+  }
+
   private alert(kind: string) {
     if (this.alerted.has(kind)) return
     this.alerted.add(kind)

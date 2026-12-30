@@ -10,7 +10,7 @@ import { readCheckpoint } from '../ingest/store.js'
 import { CursorError } from './cursor.js'
 import type { Space } from '../space/index.js'
 import { queryItems, getItem } from './items.js'
-import { sendFile, type FileCache } from './files.js'
+import type { FileCache } from './files.js'
 import { notReady, type PublicItems } from './public.js'
 import { Limits, ItemLimits, DailyLimit } from './limits.js'
 import { InvalidRequest, parseEventQuery } from './params.js'
@@ -88,9 +88,8 @@ export function createQueryServer(deps: ServerDeps) {
         if (wait) throw new XrpcError(429, 'RateLimitExceeded', 'slow down', wait)
         if (open && !daily.allow(file)) notReady()
         if (file) {
-          const data = await deps.cache!.read(space ?? deps.publicItems!, url.pathname, req.headers.range)
-          if (open && !daily.allow(true, req.method === 'HEAD' ? 0 : data.bytes?.length ?? 0)) notReady()
-          return sendFile(res, data)
+          return await deps.cache!.serve(res, space ?? deps.publicItems!, url.pathname, req.headers.range,
+            req.method === 'HEAD', open ? daily : undefined)
         }
         if (space) return send(res, 200, list ? queryItems(space, url.searchParams) : getItem(space, url.searchParams))
         const body = await (list ? deps.publicItems!.list(url.searchParams) : deps.publicItems!.get(url.searchParams))

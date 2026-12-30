@@ -79,7 +79,8 @@ async function selection(pds: PublicPds, server: string, did: string, check: () 
     if (unmatched.delete(row.rkey)) rows.set(pathOf(row), row)
     else if (extra.length < witnessLimit) extra.push(row)
     if (blocked.get(row.rkey) === row.cid) blocked.delete(row.rkey)
-    if (!blocked.size && (!unmatched.size || (lowest && row.rkey <= lowest))) break
+    // Any unresolved blocked keys get direct proofs after selection.
+    if (!unmatched.size || (lowest && row.rkey <= lowest)) break
   }
   // Only consult these paths if no retained record qualifies the account.
   // A listing supplies candidates, never evidence of eligibility.

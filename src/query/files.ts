@@ -9,13 +9,20 @@ import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { maxBytes } from '../space/records.js'
 import { ResponseTooLarge } from '../public/network.js'
-import type { PublicItems } from './public.js'
+import type { DailyLimit } from './limits.js'
+import { notReady, type PublicItems } from './public.js'
 import type { Space } from '../space/index.js'
 import { InvalidRequest } from './params.js'
 import { XrpcError } from './service.js'
 
+interface FileRequest {
+  head: boolean
+  hold(bytes: number): void
+  charge(bytes: number): void
+}
+
 type FileResult = { size: number; bytes?: never } |
-  { size: number; bytes: Buffer; type: string; start: number; partial: boolean; length: number }
+  { size: number; bytes?: Buffer; type: string; start: number; partial: boolean; length: number }
 
 interface Entry {
   path: string
@@ -60,6 +67,7 @@ export class FileCache {
   private dir = mkdtempSync(join(tmpdir(), 'iriai-files-'))
   private entries = new Map<string, Entry>()
   private used = 0
+  private publicBytes = 0
   private pending = new Map<string, ReturnType<typeof download>>()
 
   constructor(private budget = 2_000_000_000) {}
@@ -101,7 +109,50 @@ export class FileCache {
     }
   }
 
-  async read(space: Space | PublicItems, url: string, range?: string): Promise<FileResult> {
+  async serve(res: ServerResponse, space: Space | PublicItems, url: string, range: string | undefined,
+    head: boolean, daily?: DailyLimit) {
+    let held = 0
+    let sending = false
+    let refund: (() => void) | undefined
+    const release = () => {
+      this.publicBytes -= held
+      held = 0
+    }
+    try {
+      const file = await this.read(space, url, range, {
+        head,
+        hold: bytes => {
+          if (!daily) return
+          // A miss retains the whole blob even for a tiny range. Reserving
+          // its maximum also admits at most two concurrent public downloads.
+          if (this.publicBytes + bytes > 2 * maxBytes) notReady()
+          this.publicBytes += bytes
+          held = bytes
+        },
+        charge: bytes => {
+          if (!daily) return
+          refund = daily.reserveFile(head ? 0 : bytes)
+          if (!refund) notReady()
+        },
+      })
+      if (res.destroyed) return
+      sendFile(res, file)
+      refund = undefined
+      // Keep the reservation through socket backpressure. A disconnect
+      // during the read must also wait until the read itself has settled.
+      if (held && !res.writableFinished && !res.destroyed) {
+        sending = true
+        res.once('finish', release)
+        res.once('close', release)
+        return
+      }
+    } finally {
+      if (!sending) release()
+      refund?.()
+    }
+  }
+
+  async read(space: Space | PublicItems, url: string, range?: string, request?: FileRequest): Promise<FileResult> {
     const [, , owner, cid, extra] = url.split('/')
     if (extra !== undefined || !owner || !isValidDid(owner) || !cid) throw new InvalidRequest('invalid file path')
     const key = JSON.stringify(['config' in space ? space.config.space : null, url])
@@ -110,11 +161,17 @@ export class FileCache {
     if (cached) {
       this.entries.delete(key)
       this.entries.set(key, cached)
-      try {
-        const selection = select(cached.size, range)
-        if (!selection) return { size: cached.size }
-        const handle = await open(cached.path, 'r')
+      const selection = select(cached.size, range)
+      if (!selection) return { size: cached.size }
+      if (request?.head) {
+        request.charge(0)
+        return { ...selection, type: cached.type }
+      }
+      const handle = await open(cached.path, 'r').catch(() => undefined)
+      if (handle) {
         try {
+          request?.hold(selection.length)
+          request?.charge(selection.length)
           const bytes = Buffer.alloc(selection.length)
           let offset = 0
           while (offset < bytes.length) {
@@ -124,15 +181,18 @@ export class FileCache {
           }
           await this.authorize(space, key, owner, cid)
           return { ...selection, bytes, type: cached.type }
+        } catch (err) {
+          if (err instanceof XrpcError) throw err
+          this.remove(key, cached)
+          throw new XrpcError(502, 'FileUnavailable', 'file read failed')
         } finally {
           await handle.close()
         }
-      } catch (err) {
-        if (err instanceof XrpcError) throw err
-        if (this.entries.get(key) === cached) this.remove(key, cached)
-        await this.authorize(space, key, owner, cid)
       }
+      this.remove(key, cached)
+      await this.authorize(space, key, owner, cid)
     }
+    request?.hold(maxBytes)
     let fetchFile = this.pending.get(key)
     if (!fetchFile) {
       fetchFile = reader.blob(owner, cid).then(response => download(response, cid))
@@ -143,6 +203,8 @@ export class FileCache {
       const result = await fetchFile
       await this.authorize(space, key, owner, cid) // a refresh may have withdrawn it during the fetch
       const size = result.bytes.length
+      const selection = select(size, range)
+      if (selection) request?.charge(selection.length)
       if (size <= this.budget && !this.entries.has(key)) {
         for (const [k, entry] of this.entries) {
           if (this.used + size <= this.budget) break
@@ -157,8 +219,8 @@ export class FileCache {
           rmSync(path, { force: true })
         }
       }
-      const selection = select(size, range)
       if (!selection) return { size }
+      if (request?.head) return { ...selection, type: result.type }
       return { ...selection, type: result.type, bytes: result.bytes.subarray(selection.start, selection.start + selection.length) }
     } catch (err) {
       if (err instanceof XrpcError) throw err
@@ -180,19 +242,19 @@ function select(size: number, range?: string) {
 
 export function sendFile(res: ServerResponse, file: FileResult) {
   res.setHeader('accept-ranges', 'bytes')
-  if (!file.bytes) {
+  if (!('length' in file)) {
     res.statusCode = 416
     res.setHeader('content-range', 'bytes */' + file.size)
     return void res.end()
   }
-  const { bytes, start, size, type } = file
+  const { bytes, start, size, type, length } = file
   res.setHeader('x-content-type-options', 'nosniff')
   res.setHeader('content-type', type)
   if (type === 'application/octet-stream') res.setHeader('content-disposition', 'attachment')
   if (file.partial) {
     res.statusCode = 206
-    res.setHeader('content-range', `bytes ${start}-${start + bytes.length - 1}/${size}`)
+    res.setHeader('content-range', `bytes ${start}-${start + length - 1}/${size}`)
   }
-  res.setHeader('content-length', bytes.length)
+  res.setHeader('content-length', length)
   res.end(bytes)
 }

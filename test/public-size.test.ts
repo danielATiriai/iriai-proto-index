@@ -140,6 +140,7 @@ test('refresh bounds oversized values before the next batch and still updates ot
       async proof(_id: typeof identity, did: string, { collection, rkey }: Path) {
         const base = { collection, rkey, rev: current, cid: current + rkey }
         const value = { $type: post, createdAt: '2026-01-01T00:00:00Z', text: current }
+        if (collection === locationNsid) return { ...base, cid: null, value: null }
         if (did === small) return { ...base, value }
         if (rkey === '0320') return { ...base, value: { ...value, extension: { bad: 'a\0b' } } }
         if (Number(rkey) > 300) {
@@ -167,8 +168,13 @@ test('refresh bounds oversized values before the next batch and still updates ot
     assert.ok(stats.bytes <= 16_000_000)
     assert.equal((await db.query('select count(*)::int as n from items where did=$1', [large])).rows[0].n, stats.n)
     assert.equal((await db.query('select capped from item_accounts where did=$1', [large])).rows[0].capped, true)
+    // A previously blocked Location is now missing from the listing.
+    await db.query('update item_accounts set blocked=$2 where did=$1',
+      [large, JSON.stringify({ ['at://' + large + '/' + post + '/0001']: 'old' })])
     current = '3m22222222223'
     await listener.round()
+    assert.equal(locationRows, 2)
+    assert.deepEqual((await db.query('select blocked from item_accounts where did=$1', [large])).rows[0].blocked, {})
     assert.equal((await db.query("select doc->'value'->>'text' as text from items where did=$1", [small])).rows[0].text, current)
     assert.equal((await db.query('select compared from item_accounts where did=$1', [large])).rows[0].compared, current)
   })
