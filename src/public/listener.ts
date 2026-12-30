@@ -6,9 +6,12 @@ import type { Db } from '../db.js'
 import type { JetstreamEvent } from '../ingest/handler.js'
 import { writeCheckpoint } from '../ingest/store.js'
 import { Inactive, PublicPds, collections, own, type Change, type Path } from './pds.js'
-import { account, pathOf, publish, stored } from './store.js'
+import { account, pathOf, publish, qualifies, stored } from './store.js'
 
 const limit = 5000
+const witnessLimit = 100
+const maxRecordBytes = 64_000
+const accountBytes = 16_000_000
 const retryBudget = 32_000_000
 type Listing = Path & { cid: string }
 
@@ -45,13 +48,11 @@ async function selection(pds: PublicPds, server: string, did: string, check: () 
   const streams = types.map(t => pds.list(server, did, t.collection))
   const heads = await Promise.all(streams.map(stream => stream.next()))
   let capped = false
-  let witness: Listing | undefined
   for (;;) {
     check()
     let best = -1
     for (const [i, head] of heads.entries()) {
       if (head.done) continue
-      if (own.includes(head.value.collection)) witness ??= head.value
       const other = heads[best]
       if (!other || other.done || precedes(head.value, other.value)) best = i
     }
@@ -68,25 +69,41 @@ async function selection(pds: PublicPds, server: string, did: string, check: () 
   }
   const cutoff = capped ? [...rows.values()].at(-1) : undefined
   const unmatched = new Set(keys)
-  for await (const row of pds.list(server, did, locationNsid)) {
+  const lowest = [...keys].at(-1)
+  const extra: Listing[] = []
+  const locations = pds.list(server, did, locationNsid)
+  for (;;) {
+    const { done, value: row } = await locations.next()
+    if (done) break
     check()
-    witness ??= row
     if (unmatched.delete(row.rkey)) rows.set(pathOf(row), row)
+    else if (extra.length < witnessLimit) extra.push(row)
     if (blocked.get(row.rkey) === row.cid) blocked.delete(row.rkey)
-    if (!unmatched.size && !blocked.size) break
+    if (!blocked.size && (!unmatched.size || (lowest && row.rkey <= lowest))) break
   }
-  // A community event by itself doesn't qualify its account. Retain one
-  // Iriai record as evidence if none of the selected items supplies it.
-  if (![...rows.values()].some(row => own.includes(row.collection))) {
-    if (!witness) {
-      for await (const row of pds.list(server, did, eventSidecarNsid)) {
-        witness = row
-        break
-      }
+  // Only consult these paths if no retained record qualifies the account.
+  // A listing supplies candidates, never evidence of eligibility.
+  async function* candidates() {
+    yield* pds.list(server, did, eventSidecarNsid)
+    yield* extra
+    yield* locations
+    for (const [i, head] of heads.entries()) {
+      if (head.done || !own.includes(head.value.collection)) continue
+      yield head.value
+      yield* streams[i]
     }
-    if (witness) rows.set(pathOf(witness), witness)
   }
-  return { rows, capped, cutoff, keys }
+  return { rows, capped, cutoff, keys, candidates }
+}
+
+// PostgreSQL jsonb cannot represent NUL, including in an extension's keys.
+function recordBytes(value: Record<string, unknown>) {
+  let invalid = false
+  const json = JSON.stringify(value, (key, field) => {
+    if (key.includes('\0') || (typeof field === 'string' && field.includes('\0'))) invalid = true
+    return field
+  })
+  return invalid ? 0 : Buffer.byteLength(json)
 }
 
 function precedes(a: Path, b: Path) {
@@ -103,6 +120,7 @@ export class PublicListener {
   private partial = new Map<string, { source: string; rows: Map<string, Change>; bytes: number }>()
   private lastDiscovery?: number
   private running?: Promise<void>
+  private stopping = false
   private timer?: NodeJS.Timeout
 
   constructor(private db: Db, private pds: PublicPds, private log: (msg: string) => void, private now = Date.now) {}
@@ -114,9 +132,13 @@ export class PublicListener {
   }
 
   async stop() {
+    this.stopping = true
     clearInterval(this.timer)
+    for (const job of this.queued.values()) job.finish(false)
+    this.queued.clear()
     await this.running?.catch(() => {})
     while (this.active.size) await Promise.all(this.active.values())
+    this.stopping = false
   }
 
   round(force = false) {
@@ -131,7 +153,10 @@ export class PublicListener {
     let discovered = !full
     if (full) {
       try {
-        for await (const did of this.pds.discover()) this.known.add(did)
+        for await (const did of this.pds.discover()) {
+          if (this.stopping) return
+          this.known.add(did)
+        }
         discovered = true
       } catch {
         this.log('public account discovery failed')
@@ -141,6 +166,7 @@ export class PublicListener {
     await parallel([...this.known], 10, async did => {
       if (await this.schedule(did, { compare: true, full })) successes++
     })
+    if (this.stopping) return
     if (discovered && full && (successes || !this.known.size)) {
       await writeCheckpoint(this.db, 'items-initial', this.now())
       this.lastDiscovery = started
@@ -177,11 +203,14 @@ export class PublicListener {
   }
 
   private async hide(did: string) {
+    this.retry.delete(did)
+    this.partial.delete(did)
     await this.db.query(`insert into item_accounts(did,inactive) values($1,true)
       on conflict(did) do update set inactive=true,generation=item_accounts.generation+1`, [did])
   }
 
   private schedule(did: string, request: { compare?: boolean; full?: boolean; hint?: Path; returning?: boolean }) {
+    if (this.stopping) return Promise.resolve(false)
     const { compare = false, full = false, hint, returning = false } = request
     let job = this.queued.get(did)
     if (!job) {
@@ -249,7 +278,10 @@ export class PublicListener {
     const mustCompare = full || moved || state.inactive || !state.checked_at ||
       this.now() - state.checked_at.getTime() >= day || this.retry.has(did)
     const snapshot = !compare && !mustCompare ? await stored(this.db, did) : undefined
-    const needsList = snapshot && (state.capped || [...paths.keys()].some(key => !snapshot.get(key)?.cid))
+    // If all qualifying records are changing, find a replacement before
+    // publishing. Otherwise a single sidecar deletion can hide unrelated events.
+    const needsList = snapshot && (state.capped || [...paths.keys()].some(key => !snapshot.get(key)?.cid) ||
+      ![...snapshot].some(([key, row]) => row.cid && own.includes(row.collection) && !paths.has(key)))
     const head = !compare && !mustCompare && !needsList ? null : await this.pds.head(identity.server, did)
     if (head && state.rev && head < state.rev) throw new Error('older account')
     if (!mustCompare && head && head === state.compared && !paths.size) {
@@ -264,6 +296,8 @@ export class PublicListener {
     const source = JSON.stringify([identity.server, identity.key, head])
     const previous = this.partial.get(did)
     const changes: Change[] = []
+    const resumed = new Map<string, Change>()
+    let candidates: AsyncGenerator<Listing> | undefined
     if (head) {
       // The old Location may already have left the retained window. Its
       // blocked CID still lets us check an absence or replacement.
@@ -273,6 +307,7 @@ export class PublicListener {
         if (blocked.size === limit) break
       }
       const selected = await selection(this.pds, identity.server, did, check, blocked)
+      candidates = selected.candidates()
       for (const rkey of blocked.keys()) {
         const path = { collection: locationNsid, rkey }
         wanted.set(pathOf(path), path)
@@ -281,7 +316,7 @@ export class PublicListener {
       capped = selected.capped
       const outside = (row: Path) => {
         if (row.collection === locationNsid) return !selected.keys.has(row.rkey)
-        if (row.collection === eventSidecarNsid) return true
+        if (row.collection === eventSidecarNsid) return false
         return !!selected.cutoff && precedes(selected.cutoff, row)
       }
       // Truncation is eviction, never proof of deletion. An omitted row
@@ -292,7 +327,7 @@ export class PublicListener {
       }
       for (const [key, row] of selected.rows) {
         const saved = previous?.source === source && !wanted.has(key) ? previous.rows.get(key) : undefined
-        if (saved && saved.rev === head && saved.cid === row.cid) changes.push(saved)
+        if (saved && saved.rev === head && saved.cid === row.cid) resumed.set(key, saved)
         else if (moved || prior.get(key)?.cid !== row.cid) wanted.set(key, row)
       }
       for (const [key, row] of prior) {
@@ -307,13 +342,72 @@ export class PublicListener {
         }
       }
     }
+    const proof = async (path: Path) => {
+      check()
+      const change = await this.pds.proof(identity, did, path)
+      if (head && change.rev < head) throw new Error('behind head')
+      return change
+    }
+    // Account for unchanged records and resumed proofs in the same order as
+    // fresh proofs. Only five decoded proofs await size checks at a time.
+    const pending = new Map<string, Path>()
+    for (const [key, row] of prior) if (row.cid) pending.set(key, row)
+    for (const key of evicted) pending.delete(key)
+    for (const [key, row] of wanted) pending.set(key, row)
+    for (const [key, row] of resumed) pending.set(key, row)
+    const ordered = [...pending.values()].sort((a, b) => precedes(a, b) ? -1 : 1)
+    let remaining = accountBytes
+    let qualified = false
+    const retain = (row: Change) => {
+      if (!row.value) {
+        if (row.cid) capped = true
+        return row
+      }
+      const bytes = recordBytes(row.value)
+      // Leave space for the account's first qualifying Iriai record.
+      const eligible = qualified || (!!bytes && bytes <= maxRecordBytes && qualifies(did, row))
+      const reserve = eligible ? 0 : maxRecordBytes
+      if (!bytes || bytes > maxRecordBytes || bytes > remaining - reserve) {
+        if (bytes) capped = true
+        // Keep the verified CID for revision checks. Omission is not deletion.
+        return { ...row, value: null }
+      }
+      remaining -= bytes
+      qualified = eligible
+      return row
+    }
     try {
-      await parallel(wanted.values(), 5, async path => {
-        check()
-        const change = await this.pds.proof(identity, did, path)
-        if (head && change.rev < head) throw new Error('behind head')
-        changes.push(change)
-      })
+      for (let i = 0; i < ordered.length; i += 5) {
+        const batch = await Promise.allSettled(ordered.slice(i, i + 5).map(async path => {
+          const key = pathOf(path)
+          return wanted.has(key) ? proof(path) : resumed.get(key) ?? prior.get(key)!
+        }))
+        for (const result of batch) {
+          if (result.status === 'rejected') continue
+          const key = pathOf(result.value)
+          const row = retain(result.value)
+          if (prior.get(key) !== result.value) changes.push(row)
+          else if (!row.value) evicted.push(key)
+        }
+        for (const result of batch) if (result.status === 'rejected') throw result.reason
+      }
+      if (!qualified && candidates) {
+        for (let i = 0; i < witnessLimit; i++) {
+          check()
+          const { done, value: path } = await candidates.next()
+          if (done) break
+          if (pending.has(pathOf(path))) continue
+          const row = await proof(path)
+          if (row.value) {
+            const bytes = recordBytes(row.value)
+            if (bytes > maxRecordBytes || bytes > remaining) capped = true
+            else if (bytes && qualifies(did, row)) {
+              changes.push(row)
+              break
+            }
+          }
+        }
+      }
       check()
     } catch (err) {
       if (head && changes.length && !(err instanceof Inactive)) {

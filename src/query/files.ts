@@ -80,7 +80,7 @@ export class FileCache {
     try {
       return await space.file(owner, cid)
     } catch (err) {
-      if (entry) this.remove(key, entry)
+      if (entry && err instanceof XrpcError && (err.status === 403 || err.status === 404)) this.remove(key, entry)
       throw err
     }
   }

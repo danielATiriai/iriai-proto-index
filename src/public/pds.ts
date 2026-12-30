@@ -110,9 +110,10 @@ export class PublicPds {
     for await (const page of this.pages(server, 'repo.listRecords', { repo: did, collection, limit: '100' })) {
       for (const { uri, cid } of page.records) {
         const path = parseRecordAddress(uri)
-        if (path?.repo !== did || path.collection !== collection || typeof cid !== 'string' || !cid)
+        if (path?.repo !== did || path.collection !== collection || typeof cid !== 'string' || !cid || cid.length > 256)
           throw new Error('bad record listing')
-        yield { collection, rkey: path.key, cid: cid as string }
+        // Detach the key from the listing URI so a slice cannot retain a large response.
+        yield { collection, rkey: Buffer.from(path.key).toString(), cid: cid as string }
       }
     }
   }

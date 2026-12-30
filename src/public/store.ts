@@ -51,11 +51,16 @@ function document(item: Item) {
   }
 }
 
+export function qualifies(did: string, row: Change) {
+  if (!row.cid || !row.value || !own.includes(row.collection)) return false
+  return row.collection === eventSidecarNsid
+    ? validateEventSidecar(row.value, { repo: did }).ok
+    : validRow(did, { ...row, cid: row.cid, value: row.value })
+}
+
 function project(did: string, records: Map<string, Change>, blocked: Record<string, string>, log: (s: string) => void) {
   const live = [...records.values()].filter((r): r is Change & Row => !!r.cid && !!r.value)
-  const witness = live.find(r => r.collection === eventSidecarNsid
-    ? validateEventSidecar(r.value, { repo: did }).ok
-    : own.includes(r.collection) && validRow(did, r))
+  const witness = live.find(r => qualifies(did, r))
   if (!witness) return { witness, items: [] as Item[] }
   const rows = live.filter(r => r.collection !== locationNsid || blocked[String(r.value.subject)] !== r.cid)
   const items = assembleItems(did, rows, log).sort((a, b) => {

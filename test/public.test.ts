@@ -6,7 +6,8 @@ import { MemoryBlockstore, Repo, WriteOpAction, getRecords, getFullRepo, readCar
 import { cidForLex } from '@atproto/lex-cbor'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
-import { databaseUrl, freshDb } from './support.js'
+import { SIDECAR, geo, sidecarValue } from './fixtures.js'
+import { databaseUrl, freshDb, switchableDb } from './support.js'
 import { Inactive, PublicPds, type Path } from '../src/public/pds.js'
 import { PublicListener } from '../src/public/listener.js'
 import { PublicItems } from '../src/query/public.js'
@@ -268,8 +269,51 @@ test('only verified deletions break Location continuity across missed reports', 
   assert.equal((await one()).location?.cid, location.cid)
 })
 
+test('a valid older sidecar keeps community events visible without Locations', { skip: !databaseUrl }, async t => {
+  const db = await freshDb('public_witness')
+  t.after(() => db.end())
+  const s = await publisher(alice, event, { name: 'First', createdAt })
+  await s.write(undefined, 'a', locationNsid)
+  await s.write({ name: 'Second', createdAt }, 'b')
+  const sidecar = (key: string) => sidecarValue(alice, key, geo('1', '2'))
+  // The stand-in lists sidecars in insertion order, newest key first here.
+  await s.write({ ...sidecar('b'), eventUri: 'invalid' }, 'b', SIDECAR)
+  await s.write(sidecar('a'), 'a', SIDECAR)
+  const pds = network(s)
+  const listener = new PublicListener(db, pds, () => {})
+  const api = new PublicItems(db, pds, [])
+  const events = async () => (await api.list(params('author=' + alice))).items.map(i => i.uri).sort()
+  await listener.round()
+  assert.deepEqual(await events(), [address(alice, event), address(alice, event, 'b')])
+
+  // Start with b as the only retained witness, then delete it and its event.
+  await s.write(undefined, 'a', SIDECAR)
+  await s.write(sidecar('b'), 'b', SIDECAR)
+  await listener.round()
+  assert.deepEqual((await db.query("select rkey from records where collection=$1 and not deleted",
+    ['item:' + SIDECAR])).rows, [{ rkey: 'b' }])
+  await s.write(sidecar('a'), 'a', SIDECAR)
+  await s.write(undefined, 'b', event)
+  await s.write(undefined, 'b', SIDECAR)
+  await listener.handle({ ...hint, commit: { ...hint.commit, collection: SIDECAR, rkey: 'b' } })
+  assert.deepEqual(await events(), [address(alice, event)])
+  assert.equal((await api.get(params('uri=' + address(alice, event)))).value.name, 'First')
+
+  // An invalid edit to the retained sidecar also needs a replacement.
+  await s.write({ name: 'Third', createdAt }, 'c')
+  await s.write(sidecar('c'), 'c', SIDECAR)
+  await s.write({ ...sidecar('a'), eventUri: 'invalid' }, 'a', SIDECAR)
+  await listener.handle({ ...hint, commit: { ...hint.commit, collection: SIDECAR } })
+  assert.deepEqual(await events(), [address(alice, event), address(alice, event, 'c')])
+
+  // A missing listing alone does not undo the signed witness.
+  s.records.delete(SIDECAR + '/c')
+  await listener.round(true)
+  assert.deepEqual(await events(), [address(alice, event), address(alice, event, 'c')])
+})
+
 test('withdrawn public files leave disk on rejection and on periodic pruning', { skip: !databaseUrl }, async t => {
-  const db = await freshDb('public_cache')
+  const db = switchableDb(await freshDb('public_cache'))
   const cache = new FileCache()
   t.after(async () => { cache.close(); await db.end() })
   const s = await publisher(alice, post, fields)
@@ -280,6 +324,12 @@ test('withdrawn public files leave disk on rejection and on periodic pruning', {
   const file = (await api.get(params('uri=' + uri))).files[0].url
   const downloads = t.mock.method(pds, 'blob')
   await cache.read(api, file)
+  db.down = true
+  await cache.prune()
+  await assert.rejects(cache.read(api, file), { status: 503 })
+  db.down = false
+  await cache.read(api, file)
+  assert.equal(downloads.mock.callCount(), 1)
   for (const prune of [true, false]) {
     await s.write()
     await listener.round()

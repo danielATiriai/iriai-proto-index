@@ -109,3 +109,96 @@ test('time area query and five-minute round with 50000 items and 1000 accounts',
   assert.equal(page.items.length, 50)
   t.diagnostic('50000 items, 1000 accounts: area ' + (end - checked).toFixed(1) + ' ms, round ' + (checked - start).toFixed(1) + ' ms')
 })
+
+test('refresh bounds oversized values before the next batch and still updates other accounts',
+  { skip: !databaseUrl }, async t => {
+    const db = await freshDb('public_bytes')
+    t.after(() => db.end())
+    const large = 'did:plc:large'
+    const small = 'did:plc:small'
+    let current = rev
+    let unchecked = 0
+    let peak = 0
+    let locationRows = 0
+    class Large extends PublicPds {
+      async *discover() { yield large; yield small }
+      async identity() { return identity }
+      async head() { return current }
+      async *list(_server: string, did: string, collection: string) {
+        if (collection === locationNsid && did === large) {
+          // Already below the last item. No more Locations can match.
+          locationRows++
+          yield { collection, rkey: '0000', cid: 'location' }
+          throw new Error('read past lowest key')
+        }
+        if (collection !== post) return
+        for (let i = did === large ? 320 : 1; i > 0; i--) {
+          const rkey = String(i).padStart(4, '0')
+          yield { collection, rkey, cid: current + rkey }
+        }
+      }
+      async proof(_id: typeof identity, did: string, { collection, rkey }: Path) {
+        const base = { collection, rkey, rev: current, cid: current + rkey }
+        const value = { $type: post, createdAt: '2026-01-01T00:00:00Z', text: current }
+        if (did === small) return { ...base, value }
+        if (rkey === '0320') return { ...base, value: { ...value, extension: { bad: 'a\0b' } } }
+        if (Number(rkey) > 300) {
+          peak = Math.max(peak, ++unchecked)
+          let checked = false
+          const padding = 'x'.repeat(4_000_000)
+          return { ...base, value: { ...value, get extension() {
+            if (!checked) unchecked--
+            checked = true
+            return padding
+          } } }
+        }
+        return { ...base, value: { ...value, extension: 'é'.repeat(30_000) } }
+      }
+    }
+    const listener = new PublicListener(db, new Large(''), quiet)
+    await listener.round()
+    assert.ok(peak > 0 && peak <= 5)
+    assert.equal(unchecked, 0)
+    assert.equal(locationRows, 1)
+    const { rows: [stats] } = await db.query(`select count(*)::int as n, max(rkey) as newest,
+      sum(octet_length(value::text))::int as bytes from records where did=$1`, [large])
+    assert.ok(stats.n > 250 && stats.n < 300)
+    assert.equal(stats.newest, '0300')
+    assert.ok(stats.bytes <= 16_000_000)
+    assert.equal((await db.query('select count(*)::int as n from items where did=$1', [large])).rows[0].n, stats.n)
+    assert.equal((await db.query('select capped from item_accounts where did=$1', [large])).rows[0].capped, true)
+    current = '3m22222222223'
+    await listener.round()
+    assert.equal((await db.query("select doc->'value'->>'text' as text from items where did=$1", [small])).rows[0].text, current)
+    assert.equal((await db.query('select compared from item_accounts where did=$1', [large])).rows[0].compared, current)
+  })
+
+test('shutdown drains active comparisons without starting more accounts', { skip: !databaseUrl }, async t => {
+  const db = await freshDb('public_stop')
+  t.after(() => db.end())
+  let release!: () => void
+  let signal!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const ready = new Promise<void>(resolve => { signal = resolve })
+  let started = 0
+  class Waiting extends PublicPds {
+    async *discover() {
+      for (let i = 0; i < 25; i++) yield 'did:plc:waiting' + i
+    }
+    async identity() {
+      if (++started === 10) signal()
+      await gate
+      return identity
+    }
+    async head() { return rev }
+    async *list(): AsyncGenerator<{ collection: string; rkey: string; cid: string }> {}
+  }
+  const listener = new PublicListener(db, new Waiting(''), quiet)
+  const round = listener.round()
+  await ready
+  const stopping = listener.stop()
+  release()
+  await Promise.all([round, stopping])
+  assert.equal(started, 10)
+  assert.equal((await db.query("select 1 from checkpoints where name='items-initial'")).rowCount, 0)
+})
