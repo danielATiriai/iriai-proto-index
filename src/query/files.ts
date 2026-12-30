@@ -15,9 +15,15 @@ import type { Space } from '../space/index.js'
 import { InvalidRequest } from './params.js'
 import { XrpcError } from './service.js'
 
+interface Share {
+  bytes: number
+  users: number
+}
+
 interface FileRequest {
   head: boolean
-  hold(bytes: number): void
+  publicResponse?: ServerResponse
+  share?: Share
   charge(bytes: number): void
 }
 
@@ -68,9 +74,52 @@ export class FileCache {
   private entries = new Map<string, Entry>()
   private used = 0
   private publicBytes = 0
-  private pending = new Map<string, ReturnType<typeof download>>()
+  private pending = new Map<string, { result: ReturnType<typeof download>; share?: Share }>()
+  private waiting = new Set<() => void>()
 
-  constructor(private budget = 2_000_000_000) {}
+  constructor(private budget = 2_000_000_000, private waitMs = 30_000, private idleMs = 15_000) {}
+
+  // Admission and starting a download happen together. Queued readers of
+  // the same URL can then join it even when both download slots are full.
+  private async admit(res: ServerResponse, start: () => boolean) {
+    const busy = () => new XrpcError(503, 'NotReady', 'public file buffers busy', 1)
+    if (res.destroyed) throw busy()
+    if (start()) return
+    if (this.waiting.size >= 256) throw busy()
+    await new Promise<void>((resolve, reject) => {
+      const remove = () => {
+        clearTimeout(timer)
+        this.waiting.delete(retry)
+        res.off('close', cancel)
+      }
+      const cancel = () => {
+        remove()
+        reject(busy())
+      }
+      const retry = () => {
+        if (res.destroyed) return cancel()
+        if (!start()) return
+        remove()
+        resolve()
+      }
+      const timer = setTimeout(cancel, this.waitMs)
+      this.waiting.add(retry)
+      res.once('close', cancel)
+    })
+  }
+
+  private reserve(request: FileRequest, bytes: number) {
+    if (this.publicBytes + bytes > 2 * maxBytes) return false
+    this.publicBytes += bytes
+    request.share = { bytes, users: 1 }
+    return true
+  }
+
+  private shrink(share: Share, bytes: number) {
+    this.publicBytes -= share.bytes - bytes
+    share.bytes = bytes
+    for (const retry of this.waiting) retry()
+  }
 
   close() {
     rmSync(this.dir, { force: true, recursive: true })
@@ -111,36 +160,30 @@ export class FileCache {
 
   async serve(res: ServerResponse, space: Space | PublicItems, url: string, range: string | undefined,
     head: boolean, daily?: DailyLimit) {
-    let held = 0
     let sending = false
     let refund: (() => void) | undefined
+    const request: FileRequest = {
+      head,
+      publicResponse: daily ? res : undefined,
+      charge: bytes => {
+        if (!daily) return
+        refund = daily.reserveFile(head ? 0 : bytes)
+        if (!refund) notReady()
+      },
+    }
     const release = () => {
-      this.publicBytes -= held
-      held = 0
+      const share = request.share
+      request.share = undefined
+      if (share && --share.users === 0) this.shrink(share, 0)
     }
     try {
-      const file = await this.read(space, url, range, {
-        head,
-        hold: bytes => {
-          if (!daily) return
-          // A miss retains the whole blob even for a tiny range. Reserving
-          // its maximum also admits at most two concurrent public downloads.
-          if (this.publicBytes + bytes > 2 * maxBytes) notReady()
-          this.publicBytes += bytes
-          held = bytes
-        },
-        charge: bytes => {
-          if (!daily) return
-          refund = daily.reserveFile(head ? 0 : bytes)
-          if (!refund) notReady()
-        },
-      })
+      const file = await this.read(space, url, range, request)
       if (res.destroyed) return
-      sendFile(res, file)
+      sendFile(res, file, daily ? this.idleMs : undefined)
       refund = undefined
       // Keep the reservation through socket backpressure. A disconnect
       // during the read must also wait until the read itself has settled.
-      if (held && !res.writableFinished && !res.destroyed) {
+      if (request.share && !res.writableFinished && !res.destroyed) {
         sending = true
         res.once('finish', release)
         res.once('close', release)
@@ -167,10 +210,12 @@ export class FileCache {
         request.charge(0)
         return { ...selection, type: cached.type }
       }
+      if (request?.publicResponse) {
+        await this.admit(request.publicResponse, () => this.reserve(request, selection.length))
+      }
       const handle = await open(cached.path, 'r').catch(() => undefined)
       if (handle) {
         try {
-          request?.hold(selection.length)
           request?.charge(selection.length)
           const bytes = Buffer.alloc(selection.length)
           let offset = 0
@@ -189,17 +234,39 @@ export class FileCache {
           await handle.close()
         }
       }
+      if (request?.share) {
+        this.shrink(request.share, 0)
+        request.share = undefined
+      }
       this.remove(key, cached)
       await this.authorize(space, key, owner, cid)
     }
-    request?.hold(maxBytes)
-    let fetchFile = this.pending.get(key)
-    if (!fetchFile) {
-      fetchFile = reader.blob(owner, cid).then(response => download(response, cid))
+    let fetchFile!: ReturnType<typeof download>
+    const start = () => {
+      const running = this.pending.get(key)
+      if (running) {
+        if (request?.publicResponse && running.share) {
+          request.share = running.share
+          request.share.users++
+        }
+        fetchFile = running.result
+        return true
+      }
+      if (request?.publicResponse && !this.reserve(request, maxBytes)) return false
+      const share = request?.share
+      fetchFile = Promise.resolve().then(() => reader.blob(owner, cid))
+        .then(response => download(response, cid))
         .finally(() => this.pending.delete(key))
-      this.pending.set(key, fetchFile)
+        .then(result => {
+          if (share) this.shrink(share, result.bytes.length)
+          return result
+        })
+      this.pending.set(key, { result: fetchFile, share })
+      return true
     }
     try {
+      if (request?.publicResponse) await this.admit(request.publicResponse, start)
+      else start()
       const result = await fetchFile
       await this.authorize(space, key, owner, cid) // a refresh may have withdrawn it during the fetch
       const size = result.bytes.length
@@ -221,7 +288,21 @@ export class FileCache {
       }
       if (!selection) return { size }
       if (request?.head) return { ...selection, type: result.type }
-      return { ...selection, type: result.type, bytes: result.bytes.subarray(selection.start, selection.start + selection.length) }
+      let bytes = result.bytes.subarray(selection.start, selection.start + selection.length)
+      const share = request?.share
+      if (share && request && bytes.length < size) {
+        // Never wait for a second reservation while holding the first.
+        // A shared view is safe if other readers still need the whole blob
+        // and there is no room for a separate copy.
+        if (share.users === 1) {
+          bytes = Buffer.from(bytes)
+          this.shrink(share, bytes.length)
+        } else if (this.reserve(request, bytes.length)) {
+          share.users--
+          bytes = Buffer.from(bytes)
+        }
+      }
+      return { ...selection, type: result.type, bytes }
     } catch (err) {
       if (err instanceof XrpcError) throw err
       if (err instanceof ResponseTooLarge) throw new XrpcError(404, 'FileNotFound', 'file unavailable')
@@ -240,7 +321,7 @@ function select(size: number, range?: string) {
   return { size, start, length: end - start + 1, partial: true }
 }
 
-export function sendFile(res: ServerResponse, file: FileResult) {
+export function sendFile(res: ServerResponse, file: FileResult, idleMs?: number) {
   res.setHeader('accept-ranges', 'bytes')
   if (!('length' in file)) {
     res.statusCode = 416
@@ -256,5 +337,21 @@ export function sendFile(res: ServerResponse, file: FileResult) {
     res.setHeader('content-range', `bytes ${start}-${start + length - 1}/${size}`)
   }
   res.setHeader('content-length', length)
-  res.end(bytes)
+  if (!idleMs || !bytes?.length) return void res.end(bytes)
+
+  // Watch outgoing progress only. Incoming traffic on the same connection
+  // must not keep a stalled write alive.
+  let offset = 0
+  const timer = setTimeout(() => res.destroy(), idleMs)
+  res.once('close', () => clearTimeout(timer))
+  res.once('finish', () => clearTimeout(timer))
+  const writeNext = (err?: Error | null) => {
+    if (err || res.destroyed) return
+    timer.refresh()
+    const next = bytes.subarray(offset, offset + 256 * 1024)
+    offset += next.length
+    if (offset === length) res.end(next)
+    else res.write(next, writeNext)
+  }
+  writeNext()
 }
