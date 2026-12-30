@@ -541,6 +541,30 @@ test('off and an endless public listing both leave ordinary stream events runnin
   assert.equal((await api.status()).ready, true)
 })
 
+test('a restored PDS hides nobody, however long the account publishes nothing', { skip: !databaseUrl }, async t => {
+  const db = await freshDb('public_restore_quiet')
+  t.after(() => db.end())
+  let now = Date.now()
+  const clock = () => now
+  const s = await publisher(alice, post, fields)
+  const restore = await s.backup()
+  const pds = network(s)
+  const listener = new PublicListener(db, pds, () => {}, clock)
+  const one = () => new PublicItems(db, pds, [], clock).get(new URLSearchParams({ uri }))
+  await s.write({ ...fields, text: 'edit' })
+  await listener.round()
+  await restore()
+  for (let day = 0; day < 3; day++) {
+    now += 86_400_000
+    await listener.round()
+    assert.equal((await one()).value.text, 'edit')
+  }
+  await s.write({ ...fields, text: 'after' })
+  await s.write({ ...fields, text: 'after the restore' })
+  await listener.round()
+  assert.equal((await one()).value.text, 'after the restore')
+})
+
 test('a restored PDS must advance past the signed deletion unless the index itself was lost',
   { skip: !databaseUrl }, async t => {
     const db = await freshDb('public_restore')
