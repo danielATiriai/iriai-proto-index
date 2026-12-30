@@ -9,7 +9,11 @@ import { SearchStats } from './search/stats.js'
 import { Space } from './space/index.js'
 import { accountServer } from './space/client.js'
 import { FileCache } from './query/files.js'
-import { itemSettings, loadSettings } from './settings.js'
+import { PublicListener } from './public/listener.js'
+import { PublicPds } from './public/pds.js'
+import { PublicItems } from './query/public.js'
+import { DailyLimit } from './query/limits.js'
+import { publicSettings, itemSettings, loadSettings } from './settings.js'
 
 // One image, two Railway services: ROLE=ingester reads Jetstream and keeps
 // the index; ROLE=query serves getEvent and queryEvents. ROLE=all runs both
@@ -26,26 +30,35 @@ log(
     : 'search: WARNING: iriai.search_writer is not set on this service\'s connections (a pooler may drop it); each ingestion write will clear Postgres\'s verification',
 )
 
+const { itemMode, hidden, dailyBytes } = publicSettings(process.env)
+const pds = new PublicPds(settings.plcUrl)
 let ingester: Ingester | undefined
 if (settings.role !== 'query') {
   const projector = new Projector({ db, plcUrl: settings.plcUrl, log })
-  ingester = new Ingester(settings, db, projector, log)
+  ingester = new Ingester(settings, db, projector, log, {
+    items: itemMode === 'off' ? undefined : new PublicListener(db, pds, log),
+  })
   await ingester.start()
 }
 
 const stats = settings.role !== 'ingester' ? new SearchStats(db, log) : undefined
 stats?.start()
 
-const items = settings.role === 'ingester' ? undefined : itemSettings(process.env)
+const items = settings.role === 'ingester' || itemMode === 'off' ? undefined : itemSettings(process.env)
 const spaces: Space[] = []
-let cache: FileCache | undefined
+const cache = settings.role !== 'ingester' && (items || itemMode === 'public') ? new FileCache() : undefined
 let timer: NodeJS.Timeout | undefined
 if (items) {
   const open = accountServer(items.pds, settings.plcUrl, items.identifier, items.password)
-  cache = new FileCache()
   for (const config of items.spaces) spaces.push(new Space(config, open, log))
+}
+if (cache) {
+  let pruning = false
   const refresh = () => {
-    for (const space of spaces) void space.refresh().then(() => cache?.prune()).catch(() => log('space upkeep failed'))
+    for (const space of spaces) void space.refresh().then(() => cache.pruneSpaces()).catch(() => log('space upkeep failed'))
+    if (pruning) return
+    pruning = true
+    void cache.prune().catch(() => log('file upkeep failed')).finally(() => { pruning = false })
   }
   refresh()
   timer = setInterval(refresh, 60_000)
@@ -70,7 +83,9 @@ const server =
         },
         ...settings,
         health: ingestionHealth,
-        spaces, cache,
+        spaces, cache, itemMode,
+        publicItems: new PublicItems(db, pds, hidden),
+        daily: new DailyLimit(dailyBytes, log),
       })
 server.listen(settings.port, () => log(`listening on ${settings.port}`))
 

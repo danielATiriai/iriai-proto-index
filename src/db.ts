@@ -33,6 +33,24 @@ create table if not exists records (
 create index if not exists records_event_uri on records (event_uri) where event_uri is not null;
 create index if not exists records_did on records (did);
 
+create table if not exists item_accounts (
+  did text primary key,
+  server text, signing_key text, rev text, compared text,
+  checked_at timestamptz, inactive boolean not null default false,
+  capped boolean not null default false, blocked jsonb not null default '{}',
+  generation bigint not null default 0
+);
+
+create table if not exists items (
+  uri text collate "C" primary key,
+  did text not null references item_accounts,
+  kind text not null, doc jsonb not null,
+  lat double precision, lon double precision,
+  created double precision, starts double precision, ends double precision
+);
+create index if not exists items_author on items (did);
+create index if not exists items_point on items (lat, lon) where lat is not null;
+
 create table if not exists accounts (
   did text primary key,
   active boolean not null default true,

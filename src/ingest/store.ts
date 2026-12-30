@@ -140,7 +140,7 @@ export async function sidecarsOfAccount(db: Db, did: string): Promise<string[]> 
 }
 
 export async function knownDids(db: Db): Promise<string[]> {
-  const res = await db.query<{ did: string }>('select distinct did from records')
+  const res = await db.query<{ did: string }>("select distinct did from records where uri like 'at://%'")
   return res.rows.map((r) => r.did)
 }
 

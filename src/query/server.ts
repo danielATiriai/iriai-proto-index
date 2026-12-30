@@ -10,8 +10,9 @@ import { readCheckpoint } from '../ingest/store.js'
 import { CursorError } from './cursor.js'
 import type { Space } from '../space/index.js'
 import { queryItems, getItem } from './items.js'
-import { sendFile, type FileCache } from './files.js'
-import { Limits, ItemLimits } from './limits.js'
+import type { FileCache } from './files.js'
+import { notReady, type PublicItems } from './public.js'
+import { Limits, ItemLimits, DailyLimit } from './limits.js'
 import { InvalidRequest, parseEventQuery } from './params.js'
 import { XrpcError, getEvent, probeNewSession, queryEvents, type QueryDeps, type Search } from './service.js'
 
@@ -19,6 +20,9 @@ const contracts = JSON.parse(readFileSync(`${contractsRoot}SOURCE.json`, 'utf8')
 const ACCESS = 'Event queries are open with per-caller limits. Item queries and files require a space key.'
 
 export interface ServerDeps {
+  itemMode?: 'off' | 'public'
+  publicItems?: PublicItems
+  daily?: DailyLimit
   spaces?: Space[]
   cache?: FileCache
   db: Db
@@ -33,9 +37,17 @@ export interface ServerDeps {
   health?: () => Record<string, unknown>
 }
 
+function access(mode: ServerDeps['itemMode']) {
+  if (mode === 'public') return 'Open events and public items. A valid key selects a space.'
+  if (mode === 'off') return 'Open events. Items disabled.'
+  return ACCESS
+}
+
 export function createQueryServer(deps: ServerDeps) {
   const limits = new Limits(deps.rateLimitPerMinute, deps.pagingSessionsPerHour)
   const itemLimits = new ItemLimits()
+  const openLimits = new ItemLimits()
+  const daily = deps.daily ?? new DailyLimit()
   const ns = config.namespace
 
   return createServer(async (req, res) => {
@@ -43,8 +55,8 @@ export function createQueryServer(deps: ServerDeps) {
     const caller = callerOf(req)
     const file = url.pathname.startsWith('/files/')
     const list = url.pathname === `/xrpc/${ns}.queryItems`
-    const privateRoute = file || list || url.pathname === `/xrpc/${ns}.getItem`
-    if (privateRoute) {
+    const itemRoute = file || list || url.pathname === `/xrpc/${ns}.getItem`
+    if (itemRoute) {
       res.setHeader('cache-control', 'private, no-store')
       res.setHeader('access-control-allow-origin', '*')
       res.setHeader('access-control-allow-headers', 'Authorization, Range')
@@ -58,7 +70,7 @@ export function createQueryServer(deps: ServerDeps) {
             service: 'Iriai PlaceProto query service',
             methods: [`${ns}.getEvent`, `${ns}.queryEvents`, `${ns}.getItem`, `${ns}.queryItems`],
             contracts: { repository: 'danielATiriai/iriai-proto', ...contracts },
-            access: ACCESS,
+            access: access(deps.itemMode),
             health: '/xrpc/_health',
           })
         case '/health':
@@ -66,13 +78,23 @@ export function createQueryServer(deps: ServerDeps) {
           return send(res, 200, await health(deps))
       }
 
-      if (privateRoute) {
+      if (itemRoute) {
+        if (deps.itemMode === 'off') notReady()
         const space = deps.spaces?.find(s => req.headers.authorization === 'Bearer ' + s.config.key)
-        if (!space) throw new XrpcError(401, 'AuthRequired', 'app key required')
-        const wait = (file ? itemLimits.files : itemLimits.queries).request(caller)
+        const open = req.headers.authorization === undefined && deps.itemMode === 'public'
+        if (!space && !open) throw new XrpcError(401, 'AuthRequired', 'app key required')
+        const rates = open ? openLimits : itemLimits
+        const wait = (file ? rates.files : rates.queries).request(caller)
         if (wait) throw new XrpcError(429, 'RateLimitExceeded', 'slow down', wait)
-        if (file) return sendFile(res, await deps.cache!.read(space, url.pathname, req.headers.range))
-        return send(res, 200, list ? queryItems(space, url.searchParams) : getItem(space, url.searchParams))
+        if (open && !daily.allow(file)) notReady()
+        if (file) {
+          return await deps.cache!.serve(res, space ?? deps.publicItems!, url.pathname, req.headers.range,
+            req.method === 'HEAD', open ? daily : undefined)
+        }
+        if (space) return send(res, 200, list ? queryItems(space, url.searchParams) : getItem(space, url.searchParams))
+        const body = await (list ? deps.publicItems!.list(url.searchParams) : deps.publicItems!.get(url.searchParams))
+        if (!daily.allow(false, req.method === 'HEAD' ? 0 : Buffer.byteLength(JSON.stringify(body)))) notReady()
+        return send(res, 200, body)
       }
       const wait = limits.request(caller)
       if (wait > 0) throw new XrpcError(429, 'RateLimitExceeded', 'too many requests; slow down', wait)
@@ -96,7 +118,7 @@ export function createQueryServer(deps: ServerDeps) {
       if (err instanceof InvalidRequest || err instanceof CursorError) {
         return send(res, 400, { error: err.error, message: err.message })
       }
-      if (privateRoute) console.error('private request failed')
+      if (itemRoute) console.error('private request failed')
       else console.error(`${req.method} ${url.pathname} failed:`, err)
       return send(res, 500, { error: 'InternalServerError', message: 'unexpected error' })
     }
@@ -110,7 +132,7 @@ async function health(deps: ServerDeps): Promise<Record<string, unknown>> {
     contracts: contracts.tag,
     namespace: config.namespace,
     collections: [config.communityEventCollection, `${config.namespace}.event`],
-    access: ACCESS,
+    access: access(deps.itemMode),
   }
   try {
     const cp = await readCheckpoint(deps.db, CHECKPOINT)
@@ -156,6 +178,10 @@ async function health(deps: ServerDeps): Promise<Record<string, unknown>> {
     out.search = { unavailable: true }
   }
   out.index = await probeNewSession(search)
+  if (deps.publicItems) {
+    const state = await deps.publicItems.health().catch(() => ({ ready: false }))
+    out.publicItems = { ...state, enabled: deps.itemMode === 'public' }
+  }
   const active = deps.spaces?.filter(s => s.config.accounts.length)
   if (active?.length) out.spaces = active.map(s => s.health())
   return { ...out, ...(deps.health?.() ?? {}) }

@@ -55,6 +55,17 @@ function files(owner: string, media: unknown) {
   return Array.from(found, ([cid, url]) => ({ cid, url }))
 }
 
+export function validRow(owner: string, { collection, rkey, value }: Row) {
+  try {
+    if (!parseRecordAddress('at://' + owner + '/' + collection + '/' + rkey) || value?.$type !== collection) return false
+    // Validate a decoded copy. Return the original JSON, including unknown fields.
+    if (lexicons.getDef(collection)) lexicons.assertValidRecord(collection, jsonStringToLex(JSON.stringify(value)))
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function assembleItems(owner: string, rows: Row[], log: (msg: string) => void, table = types) {
   const items = new Map<string, Item>()
   const locations: Published[] = []
@@ -62,15 +73,12 @@ export function assembleItems(owner: string, rows: Row[], log: (msg: string) => 
     const type = table.find(t => t.collection === collection)
     if (!type && collection !== locationNsid) continue
     const uri = 'at://' + owner + '/' + collection + '/' + rkey
-    try {
-      if (!parseRecordAddress(uri) || value?.$type !== collection) throw new Error()
-      // Validate a decoded copy. Return the original JSON, including unknown fields.
-      if (lexicons.getDef(collection)) lexicons.assertValidRecord(collection, jsonStringToLex(JSON.stringify(value)))
-      if (type) items.set(uri, { uri, cid, value, kind: type.kind, owner, files: files(owner, value.media) })
-      else locations.push({ uri, cid, value })
-    } catch {
+    if (!validRow(owner, { collection, rkey, cid, value })) {
       log(collection === locationNsid ? 'invalid Location omitted' : 'invalid item omitted')
+      continue
     }
+    if (type) items.set(uri, { uri, cid, value, kind: type.kind, owner, files: files(owner, value.media) })
+    else locations.push({ uri, cid, value })
   }
   for (const location of locations) {
     const subject = location.value.subject

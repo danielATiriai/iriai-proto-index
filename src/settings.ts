@@ -116,3 +116,13 @@ export function itemSettings(env: NodeJS.ProcessEnv) {
     pds: env.ITEM_PDS_URL ?? 'https://pds.staging.iriai.app',
   }
 }
+
+export function publicSettings(env: NodeJS.ProcessEnv) {
+  const itemMode = env.ITEM_MODE || undefined
+  if (itemMode && itemMode !== 'public' && itemMode !== 'off') throw new Error('invalid ITEM_MODE')
+  return {
+    itemMode: itemMode as 'public' | 'off' | undefined,
+    hidden: (env.ITEM_HIDDEN ?? '').split(',').map(s => s.trim()).filter(Boolean),
+    dailyBytes: num(env, 'ITEM_GB_PER_DAY', 5) * 1e9,
+  }
+}
