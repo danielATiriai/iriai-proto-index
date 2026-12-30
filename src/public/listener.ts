@@ -284,7 +284,14 @@ export class PublicListener {
     const needsList = snapshot && (state.capped || [...paths.keys()].some(key => !snapshot.get(key)?.cid) ||
       ![...snapshot].some(([key, row]) => row.cid && own.includes(row.collection) && !paths.has(key)))
     const head = !compare && !mustCompare && !needsList ? null : await this.pds.head(identity.server, did)
-    if (head && state.rev && head < state.rev) throw new Error('older account')
+    if (head && state.rev && head < state.rev) {
+      // The server was restored from a backup, or lags. Nothing changes until
+      // the account publishes again, and the account stays visible.
+      if (paths.size || state.inactive) throw new Error('older account')
+      await this.db.query('update item_accounts set checked_at=$2 where did=$1 and generation=$3',
+        [did, new Date(this.now()), state.generation])
+      return
+    }
     if (!mustCompare && head && head === state.compared && !paths.size) {
       await this.db.query('update item_accounts set checked_at=$2 where did=$1 and generation=$3',
         [did, new Date(this.now()), state.generation])
