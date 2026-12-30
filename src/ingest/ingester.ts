@@ -1,3 +1,5 @@
+import type { PublicListener } from '../public/listener.js'
+import { collections } from '../public/pds.js'
 import type { Db } from '../db.js'
 import type { Settings } from '../settings.js'
 import { COLLECTIONS, type Projector } from './projector.js'
@@ -44,6 +46,7 @@ export interface Socket {
 }
 
 export interface IngesterOptions {
+  items?: PublicListener
   openSocket?: (url: string) => Socket
   /** First reconnect delay; doubles per failed attempt up to 30 s. */
   backoffMs?: number
@@ -75,6 +78,7 @@ export interface IngesterStatus {
  */
 export class Ingester {
   readonly status: IngesterStatus = { connected: false, disconnectedSince: Date.now(), handled: 0, errors: 0, skipped: 0 }
+  private items?: PublicListener
   private handler: Handler
   readonly upkeep: SearchUpkeep
   readonly scale: ScaleCheck
@@ -100,6 +104,7 @@ export class Ingester {
     private log: (msg: string) => void = console.log,
     options: IngesterOptions = {},
   ) {
+    this.items = options.items
     this.handler = new Handler(db, projector, log)
     const issues = new GitHubIssues(db, settings.githubAlertToken, settings.githubAlertRepo, log)
     this.upkeep = new SearchUpkeep(db, projector, log, Date.now, issues)
@@ -133,6 +138,7 @@ export class Ingester {
     }
     scale()
     this.timers.push(setInterval(scale, UPKEEP_MS))
+    this.items?.start()
     await this.connect()
   }
 
@@ -143,6 +149,7 @@ export class Ingester {
     clearTimeout(this.silenceTimer)
     this.ws?.close()
     await this.queue
+    await this.items?.stop()
     await this.scaling
     await this.flush()
   }
@@ -184,7 +191,9 @@ export class Ingester {
     try {
       const from = this.handledCursor ?? (await readCheckpoint(this.db, CHECKPOINT))?.cursor ?? this.settings.jetstreamStartCursor
       const url = new URL(this.settings.jetstreamUrl)
-      for (const c of COLLECTIONS) url.searchParams.append('wantedCollections', c)
+      for (const c of this.items ? collections : COLLECTIONS) url.searchParams.append('wantedCollections', c)
+      if (this.items && from && Date.now() - from / 1000 >= 36 * 3_600_000)
+        void this.items.round(true).catch(() => this.log('public catch-up failed'))
       if (from) url.searchParams.set('cursor', String(Math.max(0, from - REPLAY_US)))
       this.log(`connecting to ${url.host}${from ? ` from ${new Date(from / 1000).toISOString()}` : ' live'}`)
       this.listen(this.openSocket(url.toString()))
@@ -272,6 +281,7 @@ export class Ingester {
       this.log(`skipped event ${evt.kind} ${evt.did} at ${evt.time_us} after ${failed.tries} failures: ${failed.error}`)
     } else {
       try {
+        await this.items?.handle(evt)
         await this.handler.handle(evt)
       } catch (err) {
         // An outage is retried for as long as it lasts; only other failures count toward a skip.
@@ -297,6 +307,7 @@ export class Ingester {
     if (cursor === undefined || cursor === this.flushedCursor) return
     try {
       await writeCheckpoint(this.db, CHECKPOINT, cursor)
+      if (this.items) await writeCheckpoint(this.db, 'items-stream', Math.floor(cursor / 1000))
       this.flushedCursor = cursor
     } catch (err) {
       this.log(`checkpoint failed: ${(err as Error).message}`)

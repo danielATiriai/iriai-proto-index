@@ -47,6 +47,9 @@ describe('the live check (scripts/acceptance.mjs)', () => {
         }
         case '/xrpc/app.iriai.proto.getEvent':
           return json(200, { value: EVENTS.find((e) => e.uri === q.get('uri')) })
+        case '/xrpc/app.iriai.proto.queryItems':
+          assert.equal(req.headers.authorization, undefined)
+          return json(200, { items: [] })
         case '/xrpc/_health':
           return json(200, health)
       }
@@ -106,6 +109,16 @@ describe('the live check (scripts/acceptance.mjs)', () => {
     health.spaces = [{ checkedAt: new Date().toISOString() }]
     assert.equal((await run(base)).code, 0)
     health.spaces = [{ checkedAt: new Date().toISOString() }, { checkedAt: new Date(Date.now() - 120000).toISOString() }]
+    assert.equal((await run(base)).code, 1)
+  })
+
+  it('accepts an empty public list only with a current public reader', async () => {
+    const state = { enabled: true, ready: true, checkedAt: new Date().toISOString(), accounts: [] }
+    health.publicItems = state
+    const result = await run(base)
+    assert.equal(result.code, 0, result.output)
+    assert.match(result.output, /public list contains only public authors/)
+    state.ready = false
     assert.equal((await run(base)).code, 1)
   })
 

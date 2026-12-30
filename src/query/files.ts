@@ -8,6 +8,7 @@ import { isValidDid } from '@atproto/syntax'
 import { CID } from 'multiformats/cid'
 import { sha256 } from 'multiformats/hashes/sha2'
 import { maxBytes } from '../space/records.js'
+import type { PublicItems } from './public.js'
 import type { Space } from '../space/index.js'
 import { InvalidRequest } from './params.js'
 import { XrpcError } from './service.js'
@@ -19,7 +20,7 @@ interface Entry {
   path: string
   size: number
   type: string
-  space: Space
+  space: Space | PublicItems
   url: string
 }
 
@@ -49,7 +50,7 @@ async function download(response: Response, cid: string) {
   const bytes = Buffer.concat(chunks)
   if (CID.createV1(0x55, await sha256.digest(bytes)).toString() !== cid) throw new Error()
   const mime = response.headers.get('content-type')?.split(';')[0] ?? ''
-  const type = /^(image|video)\/[a-z0-9.+-]+$/i.test(mime) ? mime : 'application/octet-stream'
+  const type = /^(image\/(jpeg|png|gif|avif|webp|bmp)|video\/(mp4|webm|ogg|quicktime))$/i.test(mime) ? mime : 'application/octet-stream'
   return { bytes, type }
 }
 
@@ -73,14 +74,14 @@ export class FileCache {
   }
 
   prune() {
-    for (const [key, entry] of this.entries) if (!entry.space.files.has(entry.url)) this.remove(key, entry)
+    for (const [key, entry] of this.entries) if ('files' in entry.space && !entry.space.files.has(entry.url)) this.remove(key, entry)
   }
 
-  async read(space: Space, url: string, range?: string): Promise<FileResult> {
+  async read(space: Space | PublicItems, url: string, range?: string): Promise<FileResult> {
     const [, , owner, cid, extra] = url.split('/')
     if (extra !== undefined || !owner || !isValidDid(owner) || !cid) throw new InvalidRequest('invalid file path')
-    space.file(owner, cid)
-    const key = JSON.stringify([space.config.space, url])
+    const reader = await space.file(owner, cid)
+    const key = JSON.stringify(['config' in space ? space.config.space : null, url])
     const cached = this.entries.get(key)
     if (cached) {
       this.entries.delete(key)
@@ -97,7 +98,7 @@ export class FileCache {
             if (!part.bytesRead) throw new Error('short file')
             offset += part.bytesRead
           }
-          space.file(owner, cid)
+          await space.file(owner, cid)
           return { ...selection, bytes, type: cached.type }
         } finally {
           await handle.close()
@@ -105,18 +106,18 @@ export class FileCache {
       } catch (err) {
         if (err instanceof XrpcError) throw err
         if (this.entries.get(key) === cached) this.remove(key, cached)
-        space.file(owner, cid)
+        await space.file(owner, cid)
       }
     }
     let fetchFile = this.pending.get(key)
     if (!fetchFile) {
-      fetchFile = space.file(owner, cid).blob(owner, cid).then(response => download(response, cid))
+      fetchFile = reader.blob(owner, cid).then(response => download(response, cid))
         .finally(() => this.pending.delete(key))
       this.pending.set(key, fetchFile)
     }
     try {
       const result = await fetchFile
-      space.file(owner, cid) // a refresh may have withdrawn it during the fetch
+      await space.file(owner, cid) // a refresh may have withdrawn it during the fetch
       const size = result.bytes.length
       if (size <= this.budget && !this.entries.has(key)) {
         for (const [k, entry] of this.entries) {
@@ -162,6 +163,7 @@ export function sendFile(res: ServerResponse, file: FileResult) {
   const { bytes, start, size, type } = file
   res.setHeader('x-content-type-options', 'nosniff')
   res.setHeader('content-type', type)
+  if (type === 'application/octet-stream') res.setHeader('content-disposition', 'attachment')
   if (file.partial) {
     res.statusCode = 206
     res.setHeader('content-range', `bytes ${start}-${start + bytes.length - 1}/${size}`)

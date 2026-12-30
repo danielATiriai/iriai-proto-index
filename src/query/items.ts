@@ -11,12 +11,17 @@ function invalid(): never {
   throw new InvalidRequest('invalid item request')
 }
 
-export function getItem(space: Space, params: URLSearchParams) {
+export function itemAddress(params: URLSearchParams) {
   const uri = params.get('uri')
   if (!uri || params.size !== 1) return invalid()
   const address = parseRecordAddress(uri)
   if (!address) return invalid()
-  space.check([address.repo])
+  return { uri, owner: address.repo }
+}
+
+export function getItem(space: Space, params: URLSearchParams) {
+  const { uri, owner } = itemAddress(params)
+  space.check([owner])
   const item = space.items.get(uri)
   if (!item) throw new XrpcError(404, 'ItemNotFound', 'item unavailable')
   return item
@@ -25,7 +30,7 @@ export function getItem(space: Space, params: URLSearchParams) {
 const allowed = new Set(['latitude', 'longitude', 'radiusMeters', 'west', 'east', 'south', 'north',
   'author', 'kind', 'endingAfter', 'sort', 'limit', 'cursor'])
 
-function parse(space: Space, params: URLSearchParams) {
+export function parseItems(space: Pick<Space, 'table'>, params: URLSearchParams) {
   for (const name of params.keys()) if (!allowed.has(name)) invalid()
   for (const name of ['sort', 'endingAfter', 'cursor']) if (params.getAll(name).length > 1) invalid()
   const kinds = [...new Set(params.getAll('kind'))].sort()
@@ -46,7 +51,7 @@ function parse(space: Space, params: URLSearchParams) {
   return { ...q, sort, kinds, endingAfter: end === null ? undefined : Date.parse(end) }
 }
 
-type Filters = Omit<ReturnType<typeof parse>, 'cursor' | 'limit'>
+type Filters = Omit<ReturnType<typeof parseItems>, 'cursor' | 'limit'>
 
 function distance(q: Filters, lat: number, lon: number) {
   const r = Math.PI / 180
@@ -82,7 +87,7 @@ function rank(item: Item, q: Filters, time: string) {
 }
 
 export function queryItems(space: Space, params: URLSearchParams) {
-  const { cursor, limit, ...q } = parse(space, params)
+  const { cursor, limit, ...q } = parseItems(space, params)
   const checkedAt = space.check(q.author)
   const binding = createHash('sha256').update(JSON.stringify(q)).digest('base64url')
   let offset = 0

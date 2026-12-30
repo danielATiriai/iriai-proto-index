@@ -127,6 +127,30 @@ if (health.spaces !== undefined) {
     return age >= 0 && age < 120_000
   }), 'each configured space was read less than two minutes ago')
 }
+if (health.publicItems?.enabled) {
+  const { ready, checkedAt, accounts } = health.publicItems
+  check(ready && Date.now() - Date.parse(checkedAt) < 3_600_000, 'public listener is current')
+  const authors = new Set(accounts.filter(a => !a.inactive).map(a => a.did))
+  const query = new URLSearchParams({ ...PEACE_PLAZA, radiusMeters: '20100000', limit: '25' })
+  if (authors.size && authors.size <= 25) {
+    query.delete('radiusMeters')
+    for (const did of authors) query.append('author', did)
+  }
+  const page = await json(`${BASE}/xrpc/${NS}.queryItems?${query}`)
+  check(Array.isArray(page.items) && page.items.every(i => authors.has(i.owner)), 'public list contains only public authors')
+  const item = page.items.find(i => i.files.length) ?? page.items[0]
+  if (item) {
+    const one = await json(`${BASE}/xrpc/${NS}.getItem?${new URLSearchParams({ uri: item.uri })}`)
+    check(one.uri === item.uri && one.cid === item.cid, 'public item matches the list')
+    const file = item.files[0]
+    if (file) {
+      const path = '/files/' + item.owner + '/' + file.cid
+      check(file.url === path, 'public file path belongs to this author')
+      const response = await fetch(BASE + path, { headers: { range: 'bytes=0-0' }, signal: AbortSignal.timeout(65_000) })
+      check(response.status === 206 && (await response.arrayBuffer()).byteLength === 1, 'public file supports ranges')
+    }
+  }
+}
 const lag = health.ingestion?.lagSeconds
 check(typeof lag === 'number' && lag <= MAX_LAG_SECONDS, `ingestion.lagSeconds is ${shown(lag)} (at most ${MAX_LAG_SECONDS})`)
 

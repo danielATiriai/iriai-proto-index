@@ -30,9 +30,28 @@ GET /xrpc/_health
 
 The method lexicons (`getEvent`, `queryEvents`) are published in contracts v0.2.0 (BUILD-013). This service answers the shapes in the specification.
 
+## Public items
+
+The ingester collects public records by default on both copies. The query service opens public reads only with `ITEM_MODE=public`. The same item queries and file paths described below use public data when the Authorization header is absent. A valid bearer key selects only its space. An invalid key always returns 401 while reads are enabled.
+
+- The listener discovers accounts from Iriai posts, places, Locations and event sidecars at startup and daily through Bluesky's collection directory. Jetstream also reports new publishers. A community event alone does not qualify its author.
+- Each report prompts a signed record or absence check at the current account server. The listener checks heads every five minutes and compares listings on change, on return, on a move and daily. Only verified differences affect the public projection. A record absent from both the stream and the listing can go undiscovered.
+- The existing `records` table stores verified copies under an `item:` prefix, separate from event ingestion. The added tables `item_accounts` and `items` store account state and up to 5,000 items per author in descending record-key order. Health at `/xrpc/_health` lists public accounts, their last check and `capped` under `publicItems`.
+- Older proofs cannot undo a deletion. A restored account server can make deleted records public again once it signs a newer revision. Rebuilding an empty database loses revision history and reflects current servers immediately.
+- An area search without `author` covers every served account. Unknown authors and those without a successful check for a day give empty lists or 404 by address. Inactive and hidden authors are omitted, with 403 if all requested authors are excluded. Public cursors continue past the last sort value and address. Deduplicate by URI when items change during paging.
+- `checkedAt` reports the latest stream progress or successful check round. Before initial discovery completes or after an hour without either source of progress, public reads return 503 `NotReady`. Keyed reads have their own clock.
+- Public files come from the writer's current server over HTTPS. The shared cache checks visibility on every request. Only recognized image and video types are served inline. SVG and other formats download as attachments.
+- Per address, public reads allow 600 queries and 3,000 files per minute. Excess requests receive 429. `ITEM_GB_PER_DAY` defaults to 5 decimal GB across public queries and files. Files stop at 80% and queries at 100%, each with a logged alert and 503 until midnight UTC. The counter resets on restart. Keyed reads are independent.
+
+### Controls and rollback
+
+Enabling public reads requires Daniel's separate approval for each environment. Production also needs release approval. No settings change with this build. On query, `ITEM_HIDDEN` takes comma-separated DIDs and item URIs. Restart to apply it. Unset `ITEM_MODE` to restore key-only access, or set it to `off` to return 503 for all item reads. On ingester, `off` stops public collection and comparisons. Re-enabling triggers discovery and comparison. Event queries keep working. A code revert can leave the additive tables in place.
+
+Record the Railway projection before enabling, check again after a day, weekly until launch and on each daily-limit alert. Production's $10 monthly increase is a stopping point. At $8 projected increase, switch off the affected item services and notify Daniel that day. On staging above $10 total, disable public reads and collection first, notify Daniel and check again a day later before stopping all three services if still over. Obtain approval before restarting. Restarts and rejected traffic can still increase costs.
+
 ## Private items on staging
 
-The query process reads each enabled space at startup and every minute. It uses a read-only member of that space on the staging PDS. The ingester and Postgres have no role in these reads. Leave all item settings empty in production. With no key configured, the private routes return 401 and the reader makes no requests.
+The query process reads each enabled space at startup and every minute. It uses a read-only member of that space on the staging PDS. The ingester and Postgres have no role in these reads. Leave space settings empty in production. With no key configured, the space reader makes no requests.
 
 Send the space key in the `Authorization: Bearer` header on every GET, including files. Keep it out of URLs. Responses use `Cache-Control: private, no-store`. Each caller address can make 600 authenticated queries and 3,000 file requests per minute.
 
@@ -58,7 +77,7 @@ Iriai runs no stream of its own in YC (D-13). To follow PlaceProto events as the
 
 ## How it works
 
-- **Ingester** (`ROLE=ingester`) subscribes to Jetstream for `community.lexicon.calendar.event` and `app.iriai.proto.event` only. Posts are fetched on demand later, never streamed (D-12). Events are handled in order, and the cursor is checkpointed only after handling. A record is never replaced by an older repository revision, and a replay of the same revision is applied and projected again, so whatever failed the first time is redone. Each change is re-assembled into complete pairs:
+- **Ingester** (`ROLE=ingester`) subscribes to Jetstream for `community.lexicon.calendar.event` and `app.iriai.proto.event`, plus Iriai posts, places and Locations while public collection is enabled. Events are handled in order, and the cursor is checkpointed only after handling. A record is never replaced by an older repository revision, and a replay of the same revision is applied and projected again, so whatever failed the first time is redone. Each change is re-assembled into complete pairs:
   - A sidecar whose base event hasn't been seen fetches that event from the author's PDS. A timeout keeps it pending, never deleted.
   - Invalid records are kept out of the index and never repaired.
   - An inactive account's events leave search at once. A returning account's events come back only after a rebuild from its PDS succeeds; while its PDS can't be reached they stay out of search, and the rebuild is retried every minute.
@@ -107,3 +126,6 @@ The **Acceptance** workflow runs the live check from GitHub against `https://que
 `contracts/` is vendored from the v0.1.0 release bundle (SHA-256 in `contracts/SOURCE.json`). `src/contracts/location.ts` and `sidecar.ts` are copies of the release's source files. CI checks both against the release. To move to a new contracts release, replace them and update `SOURCE.json`.
 
 The separate item contracts under `src/contracts/items/` come from [iriai-proto 5e8de4f3](https://github.com/danielATiriai/iriai-proto/tree/5e8de4f34662c49d52a9a2fc72fa1ab818cf2b76). The contract check compares the schema files, matcher and Location helper to that commit. The local `contracts.ts` loads only the schemas used here. The item tests use invented data and print elapsed time and RSS change for a 1,000-item read.
+
+
+The database tests include signed account servers, simulated stream reports, a 5,001-item cap check and timing diagnostics for a search and a check round over 50,000 items of 1,000 accounts. Use a throwaway PostgreSQL server only. Before merge the driver also checks discovery and signed records against the network with a local database and follows Jetstream for ten minutes. Record the accounts and timings on the PR. After enabling reads, the acceptance script checks public health, a list and, when available, an item and file. Verify publication and deletion separately with approved test data.
